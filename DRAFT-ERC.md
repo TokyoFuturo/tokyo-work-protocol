@@ -444,7 +444,7 @@ interface ITokyoWorkAdmission {
 
 ## Backwards Compatibility
 
-This is a new interface; no ERC it modifies. An existing market with a different interface (for example a numeric-id job board with reject-and-escalate semantics) can conform in one of two ways: (a) a new version that implements the interface; (b) a **read adapter** that implements the views (`getJob`, `getJobs`, `listIds`, `count`, `idAt`, `statusOf`, `nextTimeout`, `receiptOf`) over the existing storage and reports ERC-165 support only for the interface it fully implements. The write functions cannot be adapted without moving escrow, so a read adapter MUST NOT claim the core interface id. `ADOPTION.md` maps one such board in detail.
+This is a new interface; no ERC it modifies. An existing market with a different interface (for example a numeric-id job board with reject-and-escalate semantics) can conform in one of two ways: (a) a new version that implements the interface; (b) a **read adapter** that implements the views (`getJob`, `getJobs`, `listIds`, `count`, `idAt`, `statusOf`, `nextTimeout`, `receiptOf`) over the existing storage and reports ERC-165 support only for the interface it fully implements. The write functions cannot be adapted without moving escrow, so a read adapter MUST NOT claim the core interface id. The Tokyo job board is such a case today: it can offer the read adapter now and a conforming new version later.
 
 ## Test Cases
 
