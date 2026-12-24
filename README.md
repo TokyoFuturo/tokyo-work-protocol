@@ -1,4 +1,4 @@
-# Tokyo Work Protocol and Agent Handover (v0.2, drafts)
+# Tokyo Work Protocol and Agent Handover (v0.3, drafts)
 
 Two proposed ERC drafts by Tokyo Futuro (@TokyoFuturo), with reference code and tests.
 
