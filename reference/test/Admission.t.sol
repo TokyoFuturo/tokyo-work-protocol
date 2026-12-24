@@ -35,6 +35,16 @@ contract AdmissionTest is Test {
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Active)); assertEq(m.getJob(id).worker, worker);
     }
 
+    /// @dev The voucher is EIP-712 typed data. Rebuilt here from the spec text, not from the contract, so a change to either side is caught.
+    function test_voucher_digest_is_eip712_typed_data() public {
+        bytes32 id = _post(admitter); uint64 dl = uint64(block.timestamp + 30 minutes);
+        bytes32 domain = keccak256(abi.encode(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"), keccak256("TokyoWork"), keccak256("1"), block.chainid, address(m)));
+        bytes32 structHash = keccak256(abi.encode(keccak256("Accept(bytes32 id,address worker,uint64 deadline,uint256 reward)"), id, worker, dl, R));
+        assertEq(m.admissionDigest(id, worker, dl), keccak256(abi.encodePacked(hex"1901", domain, structHash)));
+        // a different market, worker or deadline gives a different digest
+        assertTrue(m.admissionDigest(id, other, dl) != m.admissionDigest(id, worker, dl));
+        assertTrue(m.admissionDigest(id, worker, dl + 1) != m.admissionDigest(id, worker, dl));
+    }
     function test_plain_accept_refused_when_job_has_admitter_and_vice_versa() public {
         bytes32 id = _post(admitter);
         vm.prank(worker); vm.expectRevert(I.NeedAdmission.selector); m.accept(id, 0);

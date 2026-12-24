@@ -241,6 +241,19 @@ contract HandoverFixesTest is HandoverBase {
         bind.set(AG, 0, address(fake), 1);                                                                                       // seller points the agent at a label NFT
         vm.prank(bob); vm.expectPartialRevert(IAgentSale.SnapshotMismatch.selector); sale.buy(AG, sn, _markets(), _keys(), PRICE);
     }
+    /// @dev v0.3: the snapshot also pins the ERC-8217 registration (`bindingHashOf`), not just the token it resolves to.
+    function test_snapshot_changes_when_the_binding_registration_changes_but_the_token_does_not() public {
+        master.mint(alice, 99); bind.set(AG, 0, address(master), 99);
+        address[] memory mk = _markets(); string[] memory ks = _keys();
+        bytes32 before_ = sale.snapshotOf(AG, mk, ks);
+        bind.setSalt(AG, 1);                                                                 // same control token, same controller, different registration
+        assertEq(ctl.controllerOf(AG), alice);
+        assertTrue(sale.snapshotOf(AG, mk, ks) != before_, "binding hash must be part of the snapshot");
+    }
+    function test_agent_with_no_binding_singleton_still_has_a_snapshot() public {
+        AgentControl plain = new AgentControl(address(idr), address(0)); AgentSale s2 = new AgentSale(plain, address(idr));
+        assertTrue(s2.snapshotOf(AG, _markets(), _keys()) != bytes32(0));
+    }
     function test_bound_agent_sale_hands_over_both_tokens() public {
         master.mint(alice, 99); bind.set(AG, 0, address(master), 99);                        // agent token (id 7) and the bound NFT (id 99) both with alice
         vm.startPrank(alice); master.setApprovalForAll(address(sale), true); idr.approve(address(sale), AG); sale.list(AG, address(tok), PRICE, uint64(block.timestamp + 1 days), address(0)); vm.stopPrank();

@@ -29,10 +29,12 @@ contract MockIdentity is MockNFT {
 /// @dev ERC-8217 singleton shape: bindingOf returns (standard, boundAddress, tokenId); unknown agents revert.
 contract MockBinding {
     struct Binding { uint8 standard; address boundAddress; uint256 tokenId; }
-    mapping(uint256 => Binding) private _b; mapping(uint256 => bool) private _has;
+    mapping(uint256 => Binding) private _b; mapping(uint256 => bool) private _has; mapping(uint256 => uint256) public salt;   // salt: stands for registration data the control token does not show
     error UnknownAgent(uint256 agentId);
     function set(uint256 agentId, uint8 std, address bound, uint256 tid) external { _b[agentId] = Binding(std, bound, tid); _has[agentId] = true; }
     function bindingOf(uint256 agentId) external view returns (Binding memory) { if (!_has[agentId]) revert UnknownAgent(agentId); return _b[agentId]; }
+    function bindingHashOf(uint256 agentId) external view returns (bytes32) { if (!_has[agentId]) revert UnknownAgent(agentId); Binding memory b = _b[agentId]; return keccak256(abi.encode(b.standard, b.boundAddress, b.tokenId, salt[agentId])); }
+    function setSalt(uint256 agentId, uint256 v) external { salt[agentId] = v; }
 }
 
 /// @dev A token whose payout `transfer` first tries to re-enter a target call, to prove the lock holds; the transfer itself then succeeds.
