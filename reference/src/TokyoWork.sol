@@ -145,8 +145,13 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         _accept(id, agentId);
     }
 
+    bytes32 private constant _DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 private constant _ACCEPT_TYPEHASH = keccak256("Accept(bytes32 id,address worker,uint64 deadline,uint256 reward)");
+
+    /// @dev EIP-712 typed data, so a wallet can show the admitter what it signs. Domain: name "TokyoWork", version "1", this chain, this market.
     function admissionDigest(bytes32 id, address worker, uint64 voucherDeadline) public view returns (bytes32) {
-        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", keccak256(abi.encode("ACCEPT", block.chainid, address(this), id, worker, voucherDeadline, _jobs[id].terms.reward))));
+        bytes32 domain = keccak256(abi.encode(_DOMAIN_TYPEHASH, keccak256("TokyoWork"), keccak256("1"), block.chainid, address(this)));
+        return keccak256(abi.encodePacked("\x19\x01", domain, keccak256(abi.encode(_ACCEPT_TYPEHASH, id, worker, voucherDeadline, _jobs[id].terms.reward))));
     }
 
     /// @dev EOA signature (low-s only, so a signature cannot be re-encoded) or ERC-1271 contract. Never reverts.

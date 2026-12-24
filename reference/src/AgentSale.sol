@@ -69,9 +69,18 @@ contract AgentSale is IAgentSale {
         return keccak256(abi.encode(l.seller, l.token, l.price, l.expiresAt, l.onlyBuyer));
     }
 
+    /// @dev ERC-8217 `bindingHashOf(agentId)` read from the control contract's binding singleton, so the buyer also pins the exact registration (standard, bound address, token id). Zero when there is no singleton, the agent is unbound or the read fails.
+    function _bindingHash(uint256 agentId) internal view returns (bytes32 h) {
+        (bool ok, bytes memory r) = address(control).staticcall{gas: 50_000}(abi.encodeWithSignature("binding8217()"));
+        address b = _addr(ok, r);
+        if (b == address(0) || b.code.length == 0) return bytes32(0);
+        (ok, r) = b.staticcall{gas: 100_000}(abi.encodeWithSignature("bindingHashOf(uint256)", agentId));
+        if (ok && r.length == 32) h = abi.decode(r, (bytes32));
+    }
+
     function _whoHash(uint256 agentId) internal view returns (bytes32) {
         (address nft, uint256 tid) = _controlTokenOrZero(agentId);
-        return keccak256(abi.encode(block.chainid, address(this), agentId, nft, tid, control.controllerOf(agentId), _agentTokenOwner(agentId)));
+        return keccak256(abi.encode(block.chainid, address(this), agentId, nft, tid, control.controllerOf(agentId), _agentTokenOwner(agentId), _bindingHash(agentId)));
     }
 
     function _stateHash(uint256 agentId, string[] calldata metadataKeys) internal view returns (bytes32) {

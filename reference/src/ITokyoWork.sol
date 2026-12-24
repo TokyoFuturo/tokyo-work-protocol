@@ -188,6 +188,6 @@ interface ITokyoWorkPanel {
 interface ITokyoWorkAdmission {
     /// @notice Same effects as `accept`, plus a voucher signed by `terms.admitter` (an EOA signature, or an ERC-1271 contract). `voucherDeadline` is a unix time.
     function acceptWithAdmission(bytes32 id, uint256 agentId, uint64 voucherDeadline, bytes calldata signature) external;
-    /// @notice The digest the admitter signs: keccak256(abi.encode("ACCEPT", chainid, market, id, worker, voucherDeadline, reward)) where "ACCEPT" is an ABI-encoded `string` and `reward` the job's current reward, wrapped as an EIP-191 personal message ("\x19Ethereum Signed Message:\n32" followed by that hash). An ERC-1271 admitter receives the wrapped hash.
+    /// @notice The EIP-712 digest the admitter signs (`keccak256("\x19\x01", domainSeparator, structHash)`). Domain: `EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)` with name "TokyoWork", version "1", the chain id and this market. Struct: `Accept(bytes32 id,address worker,uint64 deadline,uint256 reward)` where `reward` is the job's current reward, so a voucher goes stale if the reward changes. An ERC-1271 admitter receives this digest.
     function admissionDigest(bytes32 id, address worker, uint64 voucherDeadline) external view returns (bytes32);
 }
