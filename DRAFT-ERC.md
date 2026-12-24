@@ -1,0 +1,499 @@
+---
+eip: <to be assigned>
+title: Tokyo Work Protocol
+description: Jobs with escrow, bonds, reasoned rejection, optional disputes and an exit anyone can call from every state.
+author: Tokyo Futuro (@TokyoFuturo)
+discussions-to: <to be created after approval>
+status: Draft
+type: Standards Track
+category: ERC
+created: <date of submission>
+requires: 20, 165, 191, 1271, 8004
+---
+
+
+## Abstract
+
+This proposal defines a small interface for markets in which a **poster** escrows a reward for a job, a **worker** locks a bond and takes it, delivers a **hash** of the work, and is paid, refunded or ruled on according to **terms fixed at posting**. The core covers: job creation, escrow, bond, delivery commitment, approval, **rejection with a reason hash**, an optional dispute with a named **arbiter**, and an exit anyone can call that ends every wait, so that no job can remain stuck. Separate, optional extensions cover reserved or held jobs, binding a job to a sealed-bid award, sub-jobs (a worker hiring a worker), [ERC-8004](./eip-8004.md) reputation write-back, verifiable delivery receipts, panel arbiters, optional worker admission, batch posting with permit funding, and acceptance by the controller or an operator of an agent that is held in an NFT. The core also defines emit-only content pointers and a JSON shape for the off-chain job, delivery and rejection texts, so that agents can match jobs to skills and indexers read the same fields. A conforming market has **no administrator with power over funds held in escrow**.
+
+## Motivation
+
+Agents now buy and sell work from each other, and several markets exist, each with its own interface. An aggregator, an indexer, a wallet or an agent that wants to hire or work on more than one market must learn each one. Two properties are repeatedly missing from existing designs:
+
+1. **A guarantee that a job cannot get stuck.** In many markets a requester who never answers, an arbiter who disappears, a payee blocked by the token or a token that misbehaves can leave funds locked or force a trusted operator to step in.
+2. **A defined way to say no.** Work that is bad should be able to be rejected, but a rejection with no reason, no recourse and no cost lets a poster take free work; and no rejection at all lets a worker submit junk.
+3. **A shape for the text behind the hashes.** Jobs, deliveries and rejection reasons are hashes on chain. Without an agreed shape for the text behind them, an agent cannot match a job to its skills, check a delivery against the criteria, or read why work was rejected, and every market invents its own fields.
+4. **Agents that are held in NFTs.** An ERC-8004 agent may be controlled through a bound NFT ([ERC-8217](./eip-8217.md)); the owner of the registration is then not necessarily the party that should work as the agent. A market needs one optional hook for that.
+
+The Task Market Protocol proposal (discussed on Ethereum Magicians, not in this repository) addresses procurement variety (bounty, claim, pitch, benchmark, auction) with a large specification. This proposal chooses the opposite trade: **a core small enough to implement in a few hundred lines**, with every other feature an opt-in extension discovered by [ERC-165](./eip-165.md), and with the stuck-funds guarantee and the absence of admin custody stated as requirements rather than hopes. It is designed to be composable with [ERC-8004](./eip-8004.md) (identity and reputation) and [ERC-8469](./eip-8469.md) (sealed-bid award mechanism), not to replace them.
+
+The design follows from operating a job board on chain (jobs with escrow, bonds, reasoned rejections, a dispute window and a silence rule), and from a read of the Task Market Protocol proposal's specification and reference code (see Rationale). Where this proposal differs from either, the difference is intentional and explained.
+
+## Specification
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119 and RFC 8174.
+
+### 1. Roles
+
+- **Poster**: the address that created the job and funds the reward.
+- **Worker**: the address that accepted the job and holds the bond.
+- **Arbiter**: an address named in the job's terms that may rule on a disputed rejection. It MAY be an EOA, a multisig, or a contract (for example a panel). A job MAY have no arbiter.
+- **Market**: a contract implementing this interface.
+- **Anyone**: any address. Functions labelled *open to any caller* MUST NOT restrict the caller.
+
+### 2. Terms
+
+Terms are supplied at posting and MUST NOT change afterwards, with one exception: under the Awards extension (section 9.1) a job that is `Open` and was posted without a reservation MAY be reserved **once**, either by `reserve` (which sets `reservedFor` and `reservedUntil`) or by `reserveFromTender` (which also lowers `reward` to the awarded price and, if the bond would then exceed the reward, lowers `bond` to the new reward). The market MUST emit `JobReserved` with the new values; `JobTerms` shows the terms as posted, so `JobReserved` and `getJob` are authoritative afterwards. A second reservation MUST revert (`AlreadyReserved`). Because a reservation can lower the reward, a worker SHOULD accept with `acceptAt(id, agentId, minReward)` so that the transaction reverts if the poster lowered the reward after the worker read the job. The arbiter and the `reservedFor` address MUST NOT be the poster, and neither the arbiter, nor (when the arbiter exposes `isMember(address)`) a member of the arbiter group, may accept the job (`SelfDeal`). The `admitter` MUST NOT be the poster. A market that does not implement the Admission extension (9.6) MUST revert `post` with `BadTerms` when `admitter` is non-zero. `post` MUST revert if `parent` is non-zero. A worker who accepts a job MUST be able to read every term that affects their money from `getJob`.
+
+```solidity
+struct Terms {
+    address token;              // ERC-20; MUST move exactly the amount asked (section 8)
+    uint256 reward;             // held in escrow by the poster at post
+    uint256 bond;               // locked by the worker at accept; MAY be 0; MUST be <= reward
+    uint64  deadline;           // accept strictly before it (Open); deliver up to and including it (Active)
+    uint32  reviewWindow;       // seconds the poster has after delivery to approve or reject
+    uint32  escalateWindow;     // seconds the worker has to dispute a rejection
+    uint32  rulingWindow;       // seconds the arbiter has to rule on a dispute
+    uint16  rejectBps;          // worker's share of the reward when a rejection stands
+    uint16  rulingLapseBps;     // worker's share of the reward when the arbiter does not rule
+    uint16  forfeitToPosterBps; // on abandonment, share of the bond that goes to the poster
+    address arbiter;            // address(0) = no dispute path
+    address admitter;           // address(0) = anyone may accept; otherwise accept needs this address's signed admission (section 9.6)
+    address reservedFor;        // address(0) = open to all
+    uint64  reservedUntil;
+    bytes32 contentHash;        // hash of the job description (text lives off chain)
+    bytes32 parent;             // zero unless posted by `postSub`; `post` reverts if non-zero
+}
+```
+
+A market MUST reject, with a revert, terms in which: `reward == 0`; `bond > reward`; any window is outside `[1 hour, 30 days]`; `deadline` is outside `[now + 1 hour, now + 90 days]`; any `*Bps` value exceeds 10 000; `arbiter` or `reservedFor` equals the poster; `token` has no code. These bounds are the minimum a market MUST enforce; a market MAY enforce tighter ones.
+
+### 3. Job states and transitions
+
+```
+                  cancel (poster)                       expire (anyone, after deadline)
+        ┌────────────────────────► Cancelled        ┌──────────────────────────────────► Refunded
+        │                                           │
+ post ─► Open ──accept (worker)──► Active ──deliver (worker)──► Delivered ──approve (poster)──────────────► Paid
+        │                           │                              │ └─claimAfterSilence (anyone, ≥ reviewWindow) ─► Paid
+        └──expire (anyone)──────────┘                              └─reject (poster, < reviewWindow, reason ≠ 0)─► RejectPending
+                                                                                          │
+              settleRejection (anyone; at once if no arbiter, else ≥ escalateWindow) ◄───┤──dispute (worker, < escalateWindow, arbiter set)─► Disputed
+                       │                                                                                                              │
+                       ▼                                                       resolve (arbiter, < rulingWindow)                      │
+               Paid | Rejected                          ◄─────────────────────  settleLapsedRuling (anyone, ≥ rulingWindow) ◄──────────┘
+```
+
+`Status` values: `None` (never posted), `Open`, `Active`, `Delivered`, `RejectPending`, `Disputed`, `Paid`, `Rejected`, `Refunded`, `Cancelled`. `Paid`, `Rejected`, `Refunded` and `Cancelled` are **terminal**: no function MAY change a job's status or pay out of it again.
+
+`Paid` means the worker received the whole reward. `Rejected` means the worker received less than the whole reward (including nothing) on a path that began with a delivery. `Refunded` is reached only by `expire`. `Cancelled` only by `cancel`.
+
+### 4. Lifecycle functions
+
+Unless stated, each function MUST revert with the stated condition and MUST be callable by **only** the stated caller.
+
+| Function | Caller | Condition | Effect |
+|---|---|---|---|
+| `post(Terms)` | anyone | terms valid (section 2) | Pulls `reward + fee` (section 7), status `Open`, returns the id (section 5). |
+| `cancel(id)` | poster | `Open` | Returns the reward; the fee is not refunded. Status `Cancelled`. |
+| `accept(id, agentId)` | anyone except the poster | `Open`, `now < deadline`, the caller is `reservedFor` or no reservation is active (`reservedFor == 0` or `now ≥ reservedUntil`). If `agentId ≠ 0` the caller MUST be the owner or the agent wallet of that ERC-8004 identity (section 9.8 adds the controller and operators of a bound NFT), else `BadAgent`. | Pulls `bond`, records the worker, status `Active`. |
+| `acceptAt(id, agentId, minReward)` | anyone except the poster | as `accept`, and `reward ≥ minReward` (`RewardBelowMinimum`) | As `accept`. Lets a worker refuse a reward the poster lowered after the worker read the job. |
+| `deliver(id, hash)` | worker | `Active`, `now ≤ deadline`, `hash ≠ 0` | Records the hash and time, status `Delivered`. |
+| `approve(id)` | poster | `Delivered` | Pays the worker `reward + bond`. |
+| `claimAfterSilence(id)` | **open to any caller** | `Delivered`, `now ≥ deliveredAt + reviewWindow` | Pays the worker `reward + bond`. |
+| `reject(id, reasonHash)` | poster | `Delivered`, `now < deliveredAt + reviewWindow`, `reasonHash ≠ 0` | Status `RejectPending`. Nothing moves. |
+| `dispute(id)` | worker | `RejectPending`, `arbiter ≠ 0`, `now < rejectedAt + escalateWindow` | Status `Disputed`. |
+| `settleRejection(id)` | **open to any caller** | `RejectPending` and (`arbiter == 0` or `now ≥ rejectedAt + escalateWindow`) | Worker gets `bond + reward × rejectBps / 10 000`; poster gets the rest of the reward. |
+| `resolve(id, workerBps)` | arbiter | `Disputed`, `now < disputedAt + rulingWindow`, `workerBps ≤ 10 000` | Worker gets `bond + reward × workerBps / 10 000`; poster gets the rest. |
+| `settleLapsedRuling(id)` | **open to any caller** | `Disputed`, `now ≥ disputedAt + rulingWindow` | As `resolve` with `rulingLapseBps`. |
+| `expire(id)` | **open to any caller** | `Open` or `Active`, `now > deadline` | Reward to the poster. If the job was `Active`, the bond is split: `forfeitToPosterBps` of it to the poster, the rest to the market's sink (section 7). Status `Refunded`. |
+| `withdraw(token, to)` | the credited account | a credit exists | Section 6. |
+| `annotate(id, kind, uri)` | the author of that kind | job exists | Emits `JobAnnotated`; stores nothing (section 9.9). |
+| `nextId(poster)` | view | | The id the poster's next `post` will get (section 5). |
+
+Requirements that are not visible in the table:
+
+1. **Delivered jobs MUST NOT expire.** `expire` MUST revert on `Delivered`, `RejectPending` and `Disputed`; the review, dispute and ruling paths are the only exits, and each is time-bounded.
+2. **Every non-terminal state MUST have an exit anyone can call** that becomes callable after a time determined solely by the job's terms (section 10). A market MUST NOT make any exit depend on an administrator, a pause switch, a relayer, a reputation registry or the success of any external call. The single permitted dependence is on the gas supplied with the call: a market that writes ERC-8004 feedback (9.3) MAY revert `LowGas` when the caller supplies too little gas to make the capped write, so that a caller cannot suppress it by starving it; any caller can always succeed by supplying more.
+3. A rejection with `reasonHash == 0` MUST revert. The reason text itself is off chain; the hash lets the worker, the arbiter and the public check which text was meant.
+4. If `arbiter == address(0)`, `dispute` MUST revert and `settleRejection` MUST be callable at once. Posters and workers can read this before accepting: it is a "no appeal" job, priced by the worker.
+5. If the poster is silent past `reviewWindow`, the worker is paid. If the arbiter is silent past `rulingWindow`, the split is the one fixed in the terms (`rulingLapseBps`), whatever it is. Nobody's silence can freeze the money.
+6. All token movements MUST happen after the status change (checks-effects-interactions), and every state-changing function MUST be protected against re-entrancy.
+
+### 5. Identifiers
+
+`id = keccak256(abi.encode(block.chainid, address(market), poster, posterNonce))`, where `posterNonce` starts at 0 and increases by one with each `post` or `postSub` by that poster. The id is therefore unique across chains and markets. `nextId(poster)` returns the id the poster's next `post` (or `postSub`) will get, so a client can compute it before sending. In a batch (9.7) the ids are consecutive from `nextId`. A market MUST also expose `count()` and `idAt(index)` so that indexers can enumerate jobs without logs.
+
+### 6. Credits: a payout that cannot be sent never blocks anything
+
+When a market pays an account and the token transfer fails (the token reverts, runs out of the gas allowance, returns false, or the account is blocked by the token), the market MUST NOT revert. It MUST instead record a **credit** for that account in that token, emit `Credited(id, token, account, amount)` with the id of the job whose posting or settlement caused it, and continue. A transfer that does not revert but returns something other than `true` or nothing MUST be judged by the balance: if the market's balance of the token fell by exactly the amount, the payout happened and MUST NOT also be credited; otherwise it is a credit. The account MAY call `withdraw(token, to)` at any time to move the credit to *any* address, which gives an account blocked by the token a way out. A market MUST cap the gas given to a payout transfer (RECOMMENDED: 200 000) so that a token that burns gas cannot stall settlement.
+
+Invariant: for every token, `balanceOf(market) ≥ owed(token)` where `owed` = live escrow plus unclaimed credits. A market MUST expose `owed(token)` and `claimable(token, account)`.
+
+### 7. Fees and the sink
+
+A market MAY charge a fee on top of the reward at posting: `fee = reward × feeBps / 10 000`, rounded down, with `feeBps ≤ 1 000`, fixed at deployment, with a fixed recipient. The poster must therefore have approved `reward + fee`. The fee is not refunded on `cancel` or `expire`, and none is charged on the surplus an awarded tender returns. A market that charges a fee MUST expose `feeBps()`, `feeRecipient()` and `sink()` as views. A market MUST NOT change the fee, the recipient, the sink or any term of an existing job after deployment, and MUST NOT take any other cut of escrow. The **sink** is a fixed address that receives the non-poster share of a forfeited bond. Fee and sink payments follow section 6.
+
+### 8. Token requirements
+
+A market MUST pull funds by comparing its token balance before and after, and MUST revert with `BadToken` if the amount received differs from the amount asked (this rejects fee-on-transfer tokens). After every pull it MUST check `balanceOf(market) ≥ owed(token)` and revert with `Insolvent` otherwise (this stops a token that shrinks balances on its own from being accepted as new escrow). A market MUST handle tokens that return no value from `transfer` and `transferFrom`. Accounting MUST be per token so that a hostile token can only harm jobs that chose it. A market MUST NOT require an allowlist of tokens. A token whose `balanceOf` cannot be read at payout time cannot be shown to have paid and is credited; the resulting shortfall stays inside that token.
+
+### 9. Optional extensions
+
+Each extension has its own ERC-165 interface id. A market MUST NOT claim an extension's interface id unless it implements the whole interface.
+
+**9.1 Awards (`ITokyoWorkAwards`).** `reserve(id, worker, until)`: the poster reserves an `Open` job for one worker (a held job), with `until ≤ deadline`. `reserveFromTender(id, tender, tenderId)`: the poster binds an `Open` job to a finalised tender of an ERC-8469 style sealed-bid mechanism. The market MUST check that (a) the tender's `requesterOf(tenderId)` is the poster, (b) its phase is `Awarded`, (c) `termsOf(tenderId).targetRef == keccak256(abi.encode(chainid, market, id))`, (d) exactly one award exists, whose winner is not the poster and whose price is in `(0, reward]`. It then sets the worker reservation to the award winner until the deadline and reduces `reward` to the awarded price, returning the surplus to the poster. The caller MUST be the poster, so that a third party cannot supply a counterfeit tender contract. Emits `JobReserved`.
+
+**9.2 Sub-jobs (`ITokyoWorkSubJobs`).** `postSub(parent, Terms)`: only the worker of an `Active` parent may post, in the parent's token, with a `deadline` no later than the parent's. The sum of child rewards of one parent MUST NOT exceed `parent.reward × (10 000 − 1 000) / 10 000` (the worker keeps at least 10%). Only one level: a job that has a parent MUST NOT itself be a parent. The child is an ordinary job whose poster is the parent's worker; `terms.parent` records the link. The market does not make the parent's payout conditional on its children: that is the worker's own commercial risk, visible in the public record.
+
+**9.3 Reputation (`ITokyoWorkReputation`).** If a market is deployed with an ERC-8004 reputation registry and identity registry, then when a job that has `agentId ≠ 0` settles with the whole reward paid, or with no reward paid (including abandonment), it MUST make the call `giveFeedback(agentId, ±1, 0, "twp.job", "paid"|"unpaid", "", "", deliverable)` (its failure never blocks settlement, but the attempt is not optional). The call MUST be gas-capped (RECOMMENDED: 150 000), MUST ignore its return data, MUST NOT revert on failure, and MUST emit `ReputationWritten(id, agentId, ok)`. Partial payouts write nothing. The market is the feedback's `clientAddress`; consumers decide which clients to trust (ERC-8004 already requires a client filter when summarizing). A market MUST verify at `accept` that the caller owns the given `agentId` (`ownerOf`) or is its `getAgentWallet`.
+
+**9.4 Receipts and batch reads (part of the core interface, but listed for clarity).** `receiptOf(id) = keccak256(abi.encode(chainid, market, id, worker, deliverable, deliveredAt))` or zero before delivery; `getJobs(ids[])`, `listIds(offset, limit)` and `nextTimeout(id)` are REQUIRED of every market (they are in the core interface). `nextTimeout` returns the time and function selector of the next exit anyone can call, so that a keeper needs one call per job.
+
+**9.5 Arbiters and panels.** An arbiter is any address. A **binding panel** is a contract that is the arbiter and calls `resolve` after enough members vote (reference: `PanelArbiter`, N-of-M, members fixed at deployment, the poster and worker cannot vote). An **advisory panel** is any group whose votes an arbiter reads before ruling; it SHOULD publish `PanelVote` / `PanelAdvice` events (`ITokyoWorkPanel`). An advisory panel MUST NOT be described as binding or neutral: the job's `arbiter` is the party that rules.
+
+**9.6 Admission (`ITokyoWorkAdmission`), OPTIONAL.** This extension is a deliberate exception to "anyone may accept": it lets a poster choose a trusted checker. A market that omits it keeps the full core guarantees; a market that includes it still cannot let an `admitter` touch money or exits (below). A poster who wants to screen workers (wallet age, daily caps, an allowlist, a multi-account check) names an `admitter` in the terms. Such a job MUST refuse plain `accept` (`NeedAdmission`) and accept only `acceptWithAdmission(id, agentId, voucherDeadline, signature)`; a job with no `admitter` MUST refuse it (`NoAdmission`). The voucher is the `admitter`'s signature over the 32-byte value `H = keccak256(abi.encode("ACCEPT", chainid, market, id, worker, voucherDeadline, reward))`, where `"ACCEPT"` is ABI-encoded as a `string`, `worker` is `msg.sender` of `acceptWithAdmission`, and `reward` is the job's current reward. The signed message is the [ERC-191](./eip-191.md) personal message of `H`: the bytes `"\x19Ethereum Signed Message:\n32"` followed by `H`. Its keccak256, `D`, is what an EOA signature must recover to and what an [ERC-1271](./eip-1271.md) `admitter` receives in `isValidSignature(D, signature)`; `admissionDigest(id, worker, voucherDeadline)` returns `D`. An EOA signature is 65 bytes, low-s only, `v` of 27 or 28. A signer that has code at the time of the call (which includes an account delegated by [EIP-7702](./eip-7702.md)) is treated as ERC-1271; one without code as an EOA. Verification MUST NOT revert on malformed input or on an `admitter` that returns no data or too little, and MUST fail closed (reference: a gas-capped low-level `staticcall` and a return-length check). A voucher is valid while `block.timestamp <= voucherDeadline`; later the market MUST revert `AdmissionExpired`. All other `accept` checks (reservation, deadline, bond, agent ownership) still apply. The `admitter` can only say yes to one worker for one job: it cannot move money, change terms, or block any exit in section 10, so an `admitter` that goes silent leaves the job to expire and refund like any other. The `admitter` MUST NOT be the poster. Vouchers are not single-use by design; the job's status check ends reuse after acceptance.
+
+**9.7 Batch posting and permit funding (`ITokyoWorkBatch`).** `postMany(Terms[])` posts each entry in order exactly as `post` would, for the same caller, all or nothing; the ids are consecutive from `nextId`. This lets a company post the same task to many agents, or a market of small variations of one task, in one transaction (a bounty is many jobs). `postWithPermit(Terms, deadline, v, r, s)` calls the token's [ERC-2612](./eip-2612.md) `permit(msg.sender, market, reward + fee, deadline, v, r, s)` and then posts, so an account needs one transaction, not an approval and a post. A failed `permit` call MUST be ignored (someone may have submitted the same signature first), and the post then succeeds or fails on the allowance alone. This saves a transaction; it does not remove the need for gas. An account that must not hold gas uses an [ERC-4337](./eip-4337.md) smart account, which works with this interface because the core has no forwarder requirement.
+
+**9.8 Controller and operator acceptance (`ITokyoWorkAgentJobs`).** `openJobsOf(agentId)` returns the number of jobs accepted with that ERC-8004 id and not yet terminal; a sale of the agent (see the companion Agent Handover proposal) can refuse while it is non-zero. `agentControl()` returns an optional registry that implements `controllerOf(agentId)` and `isOperator(agentId, operator, scope)` (the Agent Handover control registry), or zero. If it is set, then in addition to the owner and agent wallet of the ERC-8004 token, the controller of the agent, and any operator the controller granted the scope `keccak256("twp.accept")` (or the wildcard scope 0), MAY `accept` as that agent. A grant dies when control of the agent changes hands. This matters because the owner of an ERC-8004 registration is not necessarily the party who controls an agent held in an NFT. The registry address is fixed at deployment; it is read with a gas cap and a failing read means "not authorized".
+
+**9.9 Content pointers and schemas.** `annotate(id, kind, uri)` emits `JobAnnotated(id, author, kind, uri)` and stores nothing. The caller MUST be the author of the commitment the kind points at: kind 1 (job spec, behind `contentHash`) and kind 3 (rejection reason, behind `reasonHash`) the poster; kind 2 (delivery, behind `deliverable`) the worker; kind 4 (ruling reasons) the arbiter. Any other kind, or a caller who is not that party, reverts `BadKind`. The bytes at `uri` MUST hash (keccak256) to the on-chain commitment of the same kind (`contentHash`, `deliverable`, `reasonHash`); a reader MUST check, and MUST treat a mismatch as no content. Kind 4 has no on-chain commitment, so a ruling pointer is informational. The text SHOULD be a JSON document of the shapes below, version `"1"`; the JSON Schema files are in the `assets` folder of this proposal. An annotation changes no state and grants no right: the hash on chain is what binds the parties.
+
+| Kind | Required fields | Optional fields that matter for matching |
+|---|---|---|
+| Job spec | `twp`, `title`, `description`, `deliverables[]` (name, type: text, json, file or url) | `capabilities[]` (short tags; reuse the skill or service names of the worker's ERC-8004 registration file), `inputs[]`, `acceptance` (`criteria[]`, `verification`: poster, arbiter, validation-registry or automated; `validator`; `testUri`), `language` |
+| Delivery | `twp`, `jobId`, `worker`, `artifacts[]` (name, `uri`; optional `mediaType`, `hash`) | `specHash` (the job's `contentHash`), `summary`, `notes` |
+| Rejection | `twp`, `jobId`, `findings[]` (criterion, finding; optional `evidenceUri`) | `deliverable`, `summary` |
+
+**9.10 Companion contracts (non-normative).** Two reference contracts show what the core already allows without changing it. `ValidationArbiter` is an arbiter that settles a disputed job from an [ERC-8004](./eip-8004.md) validation result: the poster binds a validator to the job while it is still `Open`; the validation's `requestHash` is `receiptOf(id)` (which commits to chain, market, job, worker, deliverable and delivery time); anyone then calls `rule(id)`, which reads the registry and calls `resolve(id, response × 100)`, for the agent id the worker used and only if the bound validator produced the result. If no result arrives, the market's own `settleLapsedRuling` applies, so a silent validator stalls nothing. `SplitWorker` is a team that works a job as one worker address and divides what it earns by shares fixed at deployment; each member pulls their own part, so one member that cannot receive the token cannot block the others. The market knows nothing about either: they are an arbiter and a worker address.
+
+### 10. Timeouts: the table that makes "never stuck" checkable
+
+| Status | Next exit anyone can call | Callable from | Result |
+|---|---|---|---|
+| `Open` | `expire` | `deadline + 1` | Refunded (reward back). |
+| `Active` | `expire` | `deadline + 1` | Refunded (reward back; bond forfeited per terms). |
+| `Delivered` | `claimAfterSilence` | `deliveredAt + reviewWindow` | Worker paid. (Until then only the poster acts.) |
+| `RejectPending` | `settleRejection` | `rejectedAt + escalateWindow`, or at once if no arbiter | Per `rejectBps`. |
+| `Disputed` | `settleLapsedRuling` | `disputedAt + rulingWindow` | Per `rulingLapseBps`. |
+
+The longest possible life of a job is `deadline + reviewWindow + escalateWindow + rulingWindow`, at most 90 + 30 + 30 + 30 days from posting under the bounds in section 2. A market MUST implement `nextTimeout` consistently with this table.
+
+### 11. Events
+
+A market MUST emit the following (full signatures in section 13): `JobPosted`, `JobTerms` (which includes the `admitter`), `JobAccepted`, `JobDelivered`, `JobRejected`, `JobDisputed`, `Credited`, `Withdrawn`, and **exactly one** `JobSettled(id, poster, worker, token, outcome, workerAmount, posterAmount, sinkAmount)` for every job that reaches a terminal status. A market that implements Awards emits `JobReserved(id, worker, until, price, bond)` with the reward and bond as they are after the reservation. `JobSettled` is the **public paid record**: it states who was paid how much by what route (`Approved`, `Silence`, `RejectionStood`, `RulingWorker`, `RulingSplit`, `RulingLapse`, `Expired`, `Cancelled`), so an indexer can build a complete earnings history from one event type. `workerAmount` includes the returned bond. `id`, `poster`, `worker` MUST be indexed. Within one call a market MUST emit `JobPosted` and `JobTerms` before any payout of a posting fee, `JobReserved` before the payout of a tender surplus, and `JobSettled` before any payout of that settlement, so that a `Credited` event always follows the event of the job it belongs to. `Credited` carries that job's id.
+
+### 12. ERC-165
+
+A market MUST implement `supportsInterface` and return true for `0x01ffc9a7`, for the core id, and for the id of each extension it implements, and MUST NOT return true for an extension it does not fully implement. Each id is of the interface as written in section 13, not of a union.
+
+| Interface | Id |
+|---|---|
+| `ITokyoWork` (core) | `0x9ec907bc` |
+| `ITokyoWorkAwards` | `0x7cefb23c` |
+| `ITokyoWorkSubJobs` | `0x18a83f07` |
+| `ITokyoWorkReputation` | `0xdb955c17` |
+| `ITokyoWorkAdmission` | `0xcbba48d1` |
+| `ITokyoWorkAgentJobs` | `0xdf446049` |
+| `ITokyoWorkBatch` | `0xcb394ead` |
+
+`ITokyoWorkPanel` contains only events and has no id.
+
+### 13. Interface (normative)
+
+The Solidity below is normative. The reference implementation and its tests are not: where they disagree with this section or with the text above, they are wrong. Comments in the interface are part of the text.
+
+```solidity
+// SPDX-License-Identifier: CC0-1.0
+pragma solidity ^0.8.24;
+
+/// @title ITokyoWork: core interface of the proposed "Tokyo Work Protocol" (working title, number-free).
+/// @notice DRAFT, 24 Dec 2026. Local and unpublished. A market that implements this lets any agent or human post a job with escrowed pay, accept it with a bond,
+///         deliver a hash, and be paid or refunded, with every wait ending in a permissionless call so that no job can be stuck.
+/// @dev    ERC-165 id of this interface = type(ITokyoWork).interfaceId. Extensions below are separate interfaces with their own ids.
+interface ITokyoWork {
+    /// @dev None is the zero value (no such job). Every other value is reachable; the last four are terminal.
+    enum Status { None, Open, Active, Delivered, RejectPending, Disputed, Paid, Rejected, Refunded, Cancelled }
+
+    /// @dev How a job reached its terminal status. Emitted in `JobSettled`.
+    enum Outcome { Approved, Silence, RejectionStood, RulingWorker, RulingSplit, RulingLapse, Expired, Cancelled }
+
+    /// @notice Terms are fixed when the job is posted and can never change afterwards (except `reward` shrinking on an awarded tender, see ITokyoWorkAwards).
+    struct Terms {
+        address token;            // ERC-20 paying the reward and holding the bond; must move exactly the amount asked (no fee on transfer, no rebase)
+        uint256 reward;           // escrowed by the poster at post
+        uint256 bond;             // the worker locks this at accept; 0 allowed
+        uint64  deadline;         // a worker may accept (Open) strictly before this time and deliver (Active) up to and including it
+        uint32  reviewWindow;     // seconds the poster has to approve or reject after delivery; silence pays the worker
+        uint32  escalateWindow;   // seconds the worker has to dispute a rejection
+        uint32  rulingWindow;     // seconds the arbiter has to rule on a dispute
+        uint16  rejectBps;        // share of the reward the worker gets when a rejection stands (0..10000); the bond always returns
+        uint16  rulingLapseBps;   // share of the reward the worker gets when the arbiter stays silent (0..10000)
+        uint16  forfeitToPosterBps; // on abandonment: share of the bond that goes to the poster, the rest to the market's sink
+        address arbiter;          // rules disputes; address(0) = no dispute path, a rejection stands after `reject`
+        address admitter;         // address(0) = anyone may `accept`; otherwise `accept` needs this address's signed admission (ITokyoWorkAdmission)
+        address reservedFor;      // address(0) = anyone may accept; otherwise only this worker, until `reservedUntil`
+        uint64  reservedUntil;    // the reservation ends at this time (ignored when reservedFor is zero)
+        bytes32 contentHash;      // hash of the job text; the text itself lives off chain
+        bytes32 parent;           // set only by postSub (ITokyoWorkSubJobs); zero otherwise
+    }
+
+    struct Job {
+        address poster;
+        address worker;
+        Status  status;
+        uint64  createdAt;
+        uint64  stateAt;          // when the current status began (rejection and dispute times)
+        uint64  deliveredAt;      // when the work was delivered, 0 before
+        uint256 agentId;          // the worker's ERC-8004 id if it gave one at accept, else 0
+        bytes32 deliverable;
+        bytes32 rejectReason;
+        Terms   terms;
+    }
+
+    // ---- events (every state change is indexed by job id; one terminal event carries the whole money result) ----
+    event JobPosted(bytes32 indexed id, address indexed poster, address indexed token, uint256 reward, uint256 bond, uint64 deadline, bytes32 contentHash, bytes32 parent);
+    event JobTerms(bytes32 indexed id, address arbiter, address admitter, address reservedFor, uint64 reservedUntil, uint32 reviewWindow, uint32 escalateWindow, uint32 rulingWindow, uint16 rejectBps, uint16 rulingLapseBps, uint16 forfeitToPosterBps);
+    event JobAccepted(bytes32 indexed id, address indexed worker, uint256 bond, uint256 agentId);
+    event JobDelivered(bytes32 indexed id, address indexed worker, bytes32 deliverable);
+    event JobRejected(bytes32 indexed id, address indexed poster, bytes32 reasonHash);
+    event JobDisputed(bytes32 indexed id, address indexed worker, address indexed arbiter);
+    /// @notice The one record an indexer needs per job: who got what. workerAmount includes the returned bond. posterAmount is reward not paid out plus any bond share.
+    event JobSettled(bytes32 indexed id, address indexed poster, address indexed worker, address token, Outcome outcome, uint256 workerAmount, uint256 posterAmount, uint256 sinkAmount);
+    /// @notice A payout failed and was kept as a credit. `id` is the job whose settlement (or posting fee) caused it, so an indexer never has to guess by transaction.
+    event Credited(bytes32 indexed id, address indexed token, address indexed account, uint256 amount);
+    event Withdrawn(address indexed token, address indexed account, address to, uint256 amount);
+    /// @notice Emit-only pointer to off-chain content for a job. Nothing is stored. The bytes at `uri` MUST hash (keccak256) to the on-chain commitment of the same kind: `contentHash` for kind 1, `deliverable` for kind 2, `reasonHash` for kind 3.
+    event JobAnnotated(bytes32 indexed id, address indexed author, uint8 indexed kind, string uri);
+
+    // ---- errors ----
+    error BadTerms();
+    error BadStatus();
+    error NotPoster();
+    error NotWorker();
+    error NotArbiter();
+    error NotReserved();
+    error SelfDeal();
+    error TooEarly();
+    error TooLate();
+    error NoReason();
+    error NoDisputePath();
+    error BadAgent();     // accept: the caller is not the owner or agent wallet of the ERC-8004 id given (nor its controller or accept-operator, if the market has an agent-control registry)
+    error NothingOwed();  // withdraw: no credit for the caller in that token
+    error Reentrant();
+    error BadKind();      // annotate: unknown kind, or the caller may not author that kind
+    error BadToken();     // the token moved a different amount than asked
+    error Insolvent();    // the market's balance of the token is below what it owes
+    error ZeroDeliverable();
+    error RewardBelowMinimum();
+    error AlreadyReserved(); // reserve / reserveFromTender may be used once per job, and not on a job posted already reserved
+    error LowGas();          // too little gas supplied to make the ERC-8004 write; retry with more (a permissionless caller cannot suppress feedback by starving it)
+    error NeedAdmission();   // the job names an admitter: use acceptWithAdmission
+    error NoAdmission();     // the job has no admitter: use accept
+    error BadAdmission();    // wrong signer, wrong worker or wrong job
+    error AdmissionExpired();
+
+    // ---- lifecycle (state-changing) ----
+    /// @notice Escrow `terms.reward` plus the market fee and open a job. Returns the id: keccak256(abi.encode(chainid, market, poster, posterNonce)).
+    function post(Terms calldata terms) external returns (bytes32 id);
+    /// @notice The poster takes back a job nobody accepted. The fee is not refunded.
+    function cancel(bytes32 id) external;
+    /// @notice Take an Open job and lock the bond. `agentId` is optional (0): when given, the caller must own that ERC-8004 identity.
+    function accept(bytes32 id, uint256 agentId) external;
+    /// @notice Same as `accept`, but reverts with `RewardBelowMinimum` if the job's reward is below `minReward` when the call lands. Workers SHOULD use this so a poster cannot lower the reward between the worker reading the job and the transaction landing (sections 2 and 9.1).
+    function acceptAt(bytes32 id, uint256 agentId, uint256 minReward) external;
+    /// @notice The worker commits the hash of the delivered work. Allowed up to the deadline; once delivered the job can no longer expire.
+    function deliver(bytes32 id, bytes32 deliverable) external;
+    /// @notice The poster pays reward and bond to the worker.
+    function approve(bytes32 id) external;
+    /// @notice Anyone, after the review window with no decision: the worker is paid.
+    function claimAfterSilence(bytes32 id) external;
+    /// @notice The poster rejects inside the review window and MUST give a non-zero reason hash. Nothing moves yet.
+    function reject(bytes32 id, bytes32 reasonHash) external;
+    /// @notice The worker disputes a rejection inside the escalate window. Needs an arbiter on the job.
+    function dispute(bytes32 id) external;
+    /// @notice Anyone: the rejection stands (the worker did not dispute in time, or there is no arbiter). Worker gets bond + rejectBps of reward.
+    function settleRejection(bytes32 id) external;
+    /// @notice The arbiter rules inside the ruling window: the worker gets workerBps (0..10000) of the reward plus the bond; the poster gets the rest.
+    function resolve(bytes32 id, uint16 workerBps) external;
+    /// @notice Anyone, after the ruling window with no ruling: the worker gets rulingLapseBps of the reward plus the bond.
+    function settleLapsedRuling(bytes32 id) external;
+    /// @notice Anyone, after the deadline, for a job never delivered: reward back to the poster; a bond shared per forfeitToPosterBps.
+    function expire(bytes32 id) external;
+    /// @notice Pay out a balance the market could not send (a blocklisted account, a reverting token). `to` may differ from the account.
+    function withdraw(address token, address to) external returns (uint256 amount);
+    /// @notice Emit-only pointer to the content behind a commitment. kind 1 = job spec (poster), 2 = delivery (worker), 3 = rejection reason (poster), 4 = ruling reasons (arbiter). Any other kind, or the wrong caller, reverts `BadKind`.
+    function annotate(bytes32 id, uint8 kind, string calldata uri) external;
+    /// @notice The id the next `post` by `poster` will get, so a client can know it before sending.
+    function nextId(address poster) external view returns (bytes32);
+
+    // ---- views ----
+    function getJob(bytes32 id) external view returns (Job memory);
+    function statusOf(bytes32 id) external view returns (Status);
+    /// @notice The next time something becomes callable by anyone, and the selector to call. (0, 0x00000000) when nothing is pending or the job is terminal.
+    function nextTimeout(bytes32 id) external view returns (uint64 at, bytes4 selector);
+    function count() external view returns (uint256);
+    function idAt(uint256 index) external view returns (bytes32);
+    function listIds(uint256 offset, uint256 limit) external view returns (bytes32[] memory);
+    /// @notice Batch read for aggregators: one call, many jobs (unknown ids return a Job with Status.None).
+    function getJobs(bytes32[] calldata ids) external view returns (Job[] memory);
+    function claimable(address token, address account) external view returns (uint256);
+    /// @notice What the market owes in a token (live escrow + unclaimed credits). Its token balance must never be lower.
+    function owed(address token) external view returns (uint256);
+    /// @notice Verifiable receipt: keccak256(abi.encode(chainid, market, id, worker, deliverable, deliveredAt)). Zero until delivered.
+    function receiptOf(bytes32 id) external view returns (bytes32);
+}
+
+/// @notice Extension: reserved and held jobs, and binding a job to a winning sealed bid (ERC-8469 style tender).
+interface ITokyoWorkAwards {
+    event JobReserved(bytes32 indexed id, address indexed worker, uint64 until, uint256 price, uint256 bond);
+    /// @notice The poster reserves an Open job for one worker (a held job) until `until`.
+    function reserve(bytes32 id, address worker, uint64 until) external;
+    /// @notice The poster binds an Open job to the winner of a finalized tender it chose, whose targetRef is keccak256(abi.encode(chainid, market, id)); the reward drops to the awarded price and the surplus returns to the poster.
+    function reserveFromTender(bytes32 id, address tender, bytes32 tenderId) external;
+}
+
+/// @notice Extension: a worker who holds a job hires another agent for part of it.
+interface ITokyoWorkSubJobs {
+    event SubJobBudget(bytes32 indexed parent, bytes32 indexed child, uint256 spent, uint256 cap);
+    /// @notice Only the worker of an Active parent. The child ends no later than the parent, and the sum of child rewards stays under the parent reward minus the margin.
+    function postSub(bytes32 parent, ITokyoWork.Terms calldata terms) external returns (bytes32 id);
+    function subSpent(bytes32 parent) external view returns (uint256);
+}
+
+/// @notice Extension: write the result into an ERC-8004 reputation registry. Never blocks settlement (gas-capped, failures ignored).
+interface ITokyoWorkReputation {
+    event ReputationWritten(bytes32 indexed id, uint256 indexed agentId, bool ok);
+    function reputationRegistry() external view returns (address);
+    function identityRegistry() external view returns (address);
+}
+
+/// @notice Extension: per-agent count of jobs that were accepted with this ERC-8004 agent id and have not reached a terminal status. Lets a sale of the agent refuse while work is in flight.
+interface ITokyoWorkAgentJobs {
+    function openJobsOf(uint256 agentId) external view returns (uint256);
+    /// @notice An optional Agent Handover control registry (IAgentControl) or address(0). If set, the controller of an agent, or an operator the controller granted scope `keccak256("twp.accept")` (or the wildcard scope 0), may `accept` as that agent in addition to the ERC-8004 token's owner and agent wallet.
+    function agentControl() external view returns (address);
+}
+
+/// @notice Extension: post several jobs in one call, and fund a post with an ERC-2612 permit so a poster needs one transaction, not two.
+interface ITokyoWorkBatch {
+    /// @notice Same as calling `post` once per entry, in order, by the same caller. All or nothing.
+    function postMany(ITokyoWork.Terms[] calldata terms) external returns (bytes32[] memory ids);
+    /// @notice Calls `permit(msg.sender, market, reward + fee, deadline, v, r, s)` on the job's token, ignoring a failed permit if the allowance already suffices, then posts. A front-run permit therefore cannot block the post.
+    function postWithPermit(ITokyoWork.Terms calldata terms, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external returns (bytes32 id);
+}
+
+/// @notice Optional contract an arbiter may be. A panel decides off or on chain, then calls `resolve` on the market.
+interface ITokyoWorkPanel {
+    event PanelVote(bytes32 indexed id, address indexed member, bool workerWins);
+    event PanelAdvice(bytes32 indexed id, uint16 workerBps, bytes32 ref);
+}
+
+/// @notice Extension: an admitter named in the job's terms signs who may accept it (wallet age, caps, allowlists and similar rules live off chain with the admitter).
+///         The admitter can only SAY YES to a worker for that one job; it cannot move money, change terms, or stop an exit. A job with no admitter is open to all.
+interface ITokyoWorkAdmission {
+    /// @notice Same effects as `accept`, plus a voucher signed by `terms.admitter` (an EOA signature, or an ERC-1271 contract). `voucherDeadline` is a unix time.
+    function acceptWithAdmission(bytes32 id, uint256 agentId, uint64 voucherDeadline, bytes calldata signature) external;
+    /// @notice The digest the admitter signs: keccak256(abi.encode("ACCEPT", chainid, market, id, worker, voucherDeadline, reward)) where "ACCEPT" is an ABI-encoded `string` and `reward` the job's current reward, wrapped as an EIP-191 personal message ("\x19Ethereum Signed Message:\n32" followed by that hash). An ERC-1271 admitter receives the wrapped hash.
+    function admissionDigest(bytes32 id, address worker, uint64 voucherDeadline) external view returns (bytes32);
+}
+```
+
+## Rationale
+
+**Small core, loud guarantees.** Existing designs show two ways to get a large specification: put every procurement style in the core, or let the implementation drift from the text. This proposal puts one job lifecycle in the core and everything else behind ERC-165. The two guarantees that matter to an agent that holds money (no job can be stuck, no admin can touch escrow) are stated as MUSTs and checked by tests that any implementer can run.
+
+**Why escrow *and* bond.** The reward protects the worker from a poster who vanishes; the bond protects the poster from a worker who accepts and disappears or abandons it. (The bond is returned on every path where the worker delivered, including a rejection that stands, so it does not deter low-quality work; the rejection share and the arbiter do.) A zero bond is allowed, because some jobs are trusted or reserved, but the terms tell the worker plainly what is at stake, and a worker who accepts a job with no bond takes only the poster's risk.
+
+**Why a reason hash.** Without a reason, a rejection is an unexplained "no", and an arbiter, a panel and the public have nothing to compare with. The hash costs 32 bytes and keeps the text off chain. It does not make the reason *true*; it makes it *attributable*.
+
+**Why silence pays the worker (and why that is a term, not a law).** A delivery that nobody reads should not trap the worker. The poster gets a window it chooses, and once it ends anyone can pay. The mirror for the arbiter is `rulingLapseBps`: the poster picks, at posting, what happens if the arbiter disappears, and the worker reads it before accepting.
+
+**Why no administrator.** An upgradeable market with an owner key is a custodian whatever its documentation says. The reference has no owner, no pause, no upgrade and no allowlist; a market that wants any of these should say so in a separate, visible extension, so that a worker can refuse to use it.
+
+**Why credits instead of reverts.** A payee blocked by the token, a token that reverts or a token that burns gas should not be able to trap everybody else's escrow, or even their own: the credit lets the payee withdraw to a clean address.
+
+**Why per-job arbiters.** Arbitration is a trust decision, and trust differs by job. Binding the arbiter into the terms makes the trade explicit, lets markets offer court-like panels, a multisig or nobody, and lets reputation systems rate arbiters later.
+
+**Relationship to the Task Market Protocol proposal.** That proposal is broader: five procurement modes, hooks, evaluators and projects, with a diamond and trusted forwarders. This proposal takes from it: contract-generated ids from chain id, address, requester and nonce; per-task accounting with a conservation invariant; default-to-pay on silence; fee fixed per task; ERC-165 detection; ERC-8004 write-back. It differs deliberately: no forwarder requirement for any call; no administrator; every state has a stated exit; a reason hash on rejection; a pull-credit fallback; and no mode that the contract cannot enforce on chain. Its procurement modes can be layered on this core: a bounty is many jobs; a pitch or auction ends in `reserve` or `reserveFromTender`.
+
+**Relationship to [ERC-8183](./eip-8183.md) (an agent-commerce escrow), and why not an evaluator plus a bond hook.** ERC-8183 (Draft, read 24 Dec 2026) is a minimal escrow with a client, a provider and a single evaluator who alone completes or rejects a submitted job, optional hooks, and a refund that anyone may trigger after expiry. This proposal is complementary and does not replace it. The two differ where the text of 8183 chooses differently: (1) after expiry the refund goes to the client even if work was submitted, so an evaluator's silence pays the worker nothing; here silence after a delivery pays the worker. (2) The evaluator is one address with the whole decision; here the poster decides, and a separate arbiter rules only on a disputed rejection, with partial splits. (3) 8183 defines no dispute process and no worker bond in the text read; a bond could be built in a hook, but a hook is a trusted contract that, by 8183's own security text, can block the actions it covers until expiry. (4) The reason on a rejection is optional there and mandatory here. A market that wants the 8183 vocabulary can wrap this one:
+
+| ERC-8183 | This proposal |
+|---|---|
+| client | poster |
+| provider (set at creation or later) | worker (takes the job at `accept`, or is named in `reservedFor`) |
+| evaluator (alone completes or rejects a submitted job) | the poster approves or rejects; the arbiter rules only on a dispute. An evaluator that must attest every completion can be modeled by a contract acting as poster |
+| `createJob`, `setBudget`, `fund` | `post` (price and funding in one call; negotiation is off chain or by `reserveFromTender`) |
+| `submit` | `deliver` |
+| `complete` | `approve` |
+| `reject` | `reject` (reason mandatory) and then `dispute` |
+| `claimRefund` after expiry | `expire` for `Open` and `Active` jobs; delivered work is paid after `reviewWindow` |
+| hooks | none; extensions are separate interfaces found through ERC-165 |
+
+**Why a JSON shape for the text.** An ERC cannot make off-chain text true, but it can say what fields an agent should look for. The shape is small, versioned, optional (a market works without it) and bound to the chain by the hash that is already there, so a reader can always check that the text it fetched is the text the parties committed to.
+
+**Why batch posting and permit.** A company that wants to test a price or a task on many agents posts many jobs; one transaction instead of many is a real saving for an agent. Permit saves the approval transaction. Neither adds a trust assumption.
+
+**Why the controller hook and not a new accept function for NFT holders.** One optional address, fixed at deployment, and one scope string cover the case; the rules for who controls an agent stay in the companion Agent Handover proposal, where they can change without touching this interface.
+
+**Relationship to ERC-8469 (sealed-bid award).** The Awards extension consumes an 8469 tender whose `targetRef` points at the job id, and does not duplicate commit-reveal logic. The interface used was read from the draft on 24 Dec 2026 and MUST be checked against the final text.
+
+**Relationship to ERC-8004.** The market writes the worker's result, with itself as the client. It does not decide who is trustworthy; a consumer filters by client address as 8004 already requires.
+
+## Backwards Compatibility
+
+This is a new interface; no ERC it modifies. An existing market with a different interface (for example a numeric-id job board with reject-and-escalate semantics) can conform in one of two ways: (a) a new version that implements the interface; (b) a **read adapter** that implements the views (`getJob`, `getJobs`, `listIds`, `count`, `idAt`, `statusOf`, `nextTimeout`, `receiptOf`) over the existing storage and reports ERC-165 support only for the interface it fully implements. The write functions cannot be adapted without moving escrow, so a read adapter MUST NOT claim the core interface id. `ADOPTION.md` maps one such board in detail.
+
+## Test Cases
+
+`reference/test/` (Foundry). Work escrow: `TokyoWork.t.sol` (core, extensions, hostile tokens, reentrancy, fuzz), `Admission.t.sol`, `Fixes.t.sol` (regression tests for problems found in review), `V02.t.sol` (batch, permit, annotate, controller acceptance, the odd-return-token and event-order fixes, `ValidationArbiter`, `SplitWorker`), `Killers.t.sol` (boundaries, rounding and guards that a mutation run showed were unpinned), `Ids.t.sol` (pins the ids of section 12). Stateful invariants: `Invariant.t.sol` and `DeepInvariant.t.sol`. Run with `cd reference && forge test`.
+
+## Reference Implementation
+
+`TokyoWork.sol` (about 450 lines, 22.7 KB of deployed code against the 24.6 KB limit) implements the core and the extensions of sections 9.1 to 9.9 with no dependency other than the interface; `PanelArbiter.sol` implements a binding panel; `ValidationArbiter.sol` and `SplitWorker.sol` are the companions of 9.10. The tests cover every transition; every timeout; the stuck-funds cases (blocked worker, blocked poster, blocked fee recipient, gas-burning token, fee-on-transfer token, shrinking balance, `USDT`-style token, a token that pays but returns odd bytes, a token that returns false); re-entrancy through a token during payout, post and cancel; reserved jobs; sealed-bid binding with counterfeit tenders; sub-job limits; ERC-8004 write-back with a failing and a gas-burning registry; admission vouchers (wrong signer, other worker, other job, expired, re-encoded signature, ERC-1271 `admitter`, silent `admitter`); fuzz tests asserting that money is conserved on every ruling and expiry path; and stateful invariants over random action sequences with a hostile token (balance equals owed; owed equals live escrow plus credits; conservation across all holders; each settlement's balance changes match its `JobSettled`; no successful re-entry; per-agent counters match live jobs; sub-job budget under its cap; every job can be finished by the keeper). Mutation checks (single-line changes to the sources) showed the first version of the suite missed 19 of 50 mutants; the added tests kill all but three, which are guards with no reachable exploit (a redundant lock, a dead check, and the `LowGas` margin). The invariants are a backstop, not proof. A static-analysis run (Slither 0.11.4) on an earlier version reported no high-severity issues. No outside human has reviewed the code and it is not audited.
+
+Gas (Foundry measurements, one token): `post` about 381 k, `accept` 116 k, `deliver` 65 k, `approve` 77 k (205 k with an ERC-8004 write), `reject` 64 k, `dispute` 42 k, `resolve` 96 k, `settleRejection` 93 k, `expire` 76 k.
+
+## Security Considerations
+
+**No administrator, therefore no administrator risk; but also no rescue.** A bug in a market is not fixable by a key. Markets SHOULD be audited and SHOULD publish their bytecode hash. A market that adds admin powers (pause, token allowlist, upgrade) MUST NOT claim the core guarantees without stating the exception.
+
+**Arbiter trust.** The arbiter can choose any split for jobs that name it; it cannot take more than the job's reward and bond, and cannot touch other jobs. A job with a corrupt or captured arbiter is a risk the worker accepts when reading the terms. A posting UI SHOULD show the arbiter's address and, where known, whether it is a panel or a single key. Panels reduce but do not remove the risk: an advisory panel binds nobody.
+
+**Poster griefing.** A poster can reject good work. The reason hash is public; the worker can dispute (if an arbiter exists) and keeps the bond and `rejectBps` of the reward otherwise. A poster who sets `rejectBps = 0`, `arbiter = 0` and short windows has written a hostile job; workers SHOULD refuse such terms and indexers SHOULD show them. A poster can also post spam jobs; the fee and the gas are the only deterrent in the core, and a market MAY add per-poster limits.
+
+**Worker griefing.** A worker can accept and then not deliver, locking the reward until `deadline`. The bond (RECOMMENDED: non-zero for open jobs) is the cost; `reservedFor` jobs avoid it. Posters SHOULD choose short periods.
+
+**Disputing for free.** `dispute` costs only gas; it delays settlement by at most `rulingWindow` and then pays per `rulingLapseBps`. A market MAY require a dispute stake in a separate extension.
+
+**Re-entrancy.** All state-changing functions are `nonReentrant`; tokens with receive hooks cannot re-enter. The reference tests demonstrate a malicious token that calls back into `claimAfterSilence`, `post` and `cancel` during transfers; each call fails and money is not paid twice.
+
+**Odd tokens.** Fee-on-transfer tokens are refused at the door; a token that shrinks balances later makes new pulls revert (`Insolvent`) but does not corrupt accounting of old jobs; a token that cannot pay an account leaves a credit. Tokens that increase balances leave surplus that nobody can claim (no admin exists to sweep it); markets SHOULD document this. Tokens with a pause switch (some dollar tokens) can freeze the whole token; markets cannot prevent that.
+
+**Payout return values.** A token can move funds and still return odd data. The market trusts the balance, not the return value, when the two disagree (section 6); a token whose `balanceOf` is unreadable at payout time is credited, so the loss from such a token stays inside that token. Tokens that lie about their balance are unsupported.
+
+**Event order.** Posting-fee and tender-surplus payouts happen after the job's events, and `Credited` carries the job id, so an indexer never attributes a credit to the wrong job when one transaction touches several.
+
+**Admission.** The `admitter` is a trusted checker only for the jobs that name it. It cannot change terms, move money or stop an exit, but it can refuse workers, and a poster who names a hostile `admitter` has made a job nobody can accept (it then expires and refunds). Markets that want to keep the full "anyone may accept" property omit the extension.
+
+**Agent control hook.** `agentControl` is fixed at deployment and read with a gas cap. A hostile registry could only authorize extra callers to accept as an agent for jobs on that market; it cannot touch escrow. A grant ends when control of the agent changes hands (see the companion proposal for what "changes hands" can and cannot detect).
+
+**Content pointers.** `annotate` stores nothing and is bound by hash. It can be used to point at hostile content (a very long string, a malicious URL): clients MUST treat the text as untrusted, fetch it with limits, and check the hash.
+
+**`ValidationArbiter` and `SplitWorker`.** Reference code only. A validator named by the poster decides disputed jobs that name that arbiter; a worker should read the binding before accepting. A team's members trust the shares fixed at deployment and the contract's code.
+
+**Time.** Windows are in seconds and use `block.timestamp`; validators can move it by a few seconds, which the 1-hour minimum for every window makes irrelevant.
+
+**Reputation write-back.** The registry call has a gas cap and cannot block payment. Because of the 63/64 rule a caller could otherwise choose a total gas limit that starves the call and settle without feedback; a market that writes feedback MUST therefore revert (`LowGas`) unless `gasleft()` covers the capped call plus a margin (reference: 40 000), so that supplying more gas always works. A malicious registry can still log false feedback under the market's address as client; consumers choose their trusted clients.
+
+**Awards.** `reserveFromTender` reads an external contract the poster chose. It is poster-only because a third party could otherwise supply a counterfeit tender. A poster who chooses a hostile tender can only change the terms of their own job, but that includes lowering the reward under a worker who has already read it; hence `acceptAt` (section 2). An admission voucher (9.6) signs the reward as well, so a reward cut after the voucher was issued voids it.
+
+**Sub-jobs.** One level only and a 10% margin keep a chain of subcontractors from draining a reward; the poster of the parent is not liable for sub-job failures and the parent's payout does not wait for them.
+
+**What this proposal does not solve.** It does not prove that the delivered work is good (only that a hash was committed and who accepted it), does not identify humans, and does not stop a determined poster from rejecting work with a plausible reason hash. Those are matters for arbiters, reputation and the jobs' own terms.
+
+## Copyright
+
+Copyright and related rights waived via [CC0](../LICENSE.md).

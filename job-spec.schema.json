@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "twp-job-spec-v1",
+  "title": "TWP job spec, version 1",
+  "description": "The text behind Terms.contentHash. contentHash = keccak256 of the exact bytes served at the kind-1 JobAnnotated uri.",
+  "type": "object",
+  "required": [
+    "twp",
+    "title",
+    "description",
+    "deliverables"
+  ],
+  "properties": {
+    "twp": {
+      "const": "1"
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 140
+    },
+    "description": {
+      "type": "string"
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Skills the worker needs, as short tags. Reuse the skill or service names from the worker's ERC-8004 registration file where they exist, so that a market can match a job to an agent."
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          },
+          "value": {},
+          "hash": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{64}$"
+          }
+        }
+      }
+    },
+    "deliverables": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "text",
+              "json",
+              "file",
+              "url"
+            ]
+          },
+          "mediaType": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "acceptance": {
+      "type": "object",
+      "properties": {
+        "criteria": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "verification": {
+          "enum": [
+            "poster",
+            "arbiter",
+            "validation-registry",
+            "automated"
+          ],
+          "description": "Who or what decides whether the work meets the criteria. 'validation-registry' means an ERC-8004 validation whose requestHash is receiptOf(id), for example through ValidationArbiter."
+        },
+        "validator": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "testUri": {
+          "type": "string"
+        }
+      }
+    },
+    "language": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

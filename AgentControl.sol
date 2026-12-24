@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: CC0-1.0
+pragma solidity ^0.8.24;
+
+import {IAgentControl} from "./IAgentHandover.sol";
+
+/// @dev Reference implementation of IAgentControl. No owner, no admin, no upgrade. One instance per identity registry.
+///      `identity` is an ERC-8004 identity registry (an ERC-721 whose token id is the agent id). `binding8217` is the chain's ERC-8217 singleton, or address(0) if bindings are not used.
+contract AgentControl is IAgentControl {
+    address public immutable identity;
+    address public immutable binding8217;
+
+    struct State { address controller; uint64 epoch; }
+    mapping(uint256 => State) private _s;
+    mapping(uint256 => uint64[]) private _changeTimes;      // _changeTimes[id][e-1] = time epoch e began
+    struct Grant { uint64 epoch; uint64 expiresAt; }
+    mapping(uint256 => mapping(address => mapping(bytes32 => Grant))) private _grants;
+    mapping(uint256 => uint256) private _opChanges;
+
+    constructor(address identity_, address binding8217_) { identity = identity_; binding8217 = binding8217_; }
+
+    // ---------------------------------------------------------------- who controls the agent
+    /// @dev Reverts `Unsupported` for a binding that is not an ERC-721 token. Views that third parties call (`controllerOf`, `isOperator`, `epochOf`) never revert for that reason.
+    function controlToken(uint256 agentId) external view returns (address nft, uint256 tokenId) {
+        bool ok; (ok, nft, tokenId) = _tryResolve(agentId);
+        if (!ok) revert Unsupported();
+    }
+
+    /// @dev Resolves the control token. `bindingOf(uint256)` returns `(uint8 standard, address boundAddress, uint256 tokenId)`, a static struct: exactly 96 bytes with clean words.
+    ///      - answered, ERC721 (standard 0): the bound token controls the agent;
+    ///      - answered with any other standard, a wrong length, or a dirty word: unsupported in this version (nobody controls it);
+    ///      - reverted with exactly `UnknownAgent(uint256)`, or the singleton has no code: the agent is not bound, so the ERC-8004 token itself controls it;
+    ///      - reverted any other way (including out of gas): unsupported. A caller cannot switch control to the agent token by starving the call.
+    function _tryResolve(uint256 agentId) internal view returns (bool ok, address nft, uint256 tokenId) {
+        if (binding8217 != address(0) && binding8217.code.length != 0) {
+            (bool s_, bytes memory r) = binding8217.staticcall{gas: 100_000}(abi.encodeWithSignature("bindingOf(uint256)", agentId));
+            if (s_) {
+                if (r.length != 96) return (false, address(0), 0);
+                uint256 std = uint256(bytes32(r)); uint256 bound; uint256 tid;
+                assembly { bound := mload(add(r, 64)) tid := mload(add(r, 96)) }
+                if (std == 0 && bound <= type(uint160).max) return (true, address(uint160(bound)), tid);
+                return (false, address(0), 0);
+            }
+            if (!(r.length == 36 && bytes4(r) == bytes4(keccak256("UnknownAgent(uint256)")))) return (false, address(0), 0);
+        }
+        return (true, identity, agentId);
+    }
+
+    /// @dev The controller if it can be read cleanly. `ok == false` for unsupported bindings, failed or malformed `ownerOf`, a dirty address word, or a zero owner.
+    function _controller(uint256 agentId) internal view returns (bool ok, address c) {
+        (bool good, address nft, uint256 tid) = _tryResolve(agentId);
+        if (!good) return (false, address(0));
+        (bool s_, bytes memory r) = nft.staticcall{gas: 150_000}(abi.encodeWithSelector(0x6352211e, tid));   // ownerOf(uint256); generous cap for ERC-721A style scans
+        if (!s_ || r.length != 32) return (false, address(0));
+        uint256 w = abi.decode(r, (uint256));
+        if (w == 0 || w > type(uint160).max) return (false, address(0));
+        return (true, address(uint160(w)));
+    }
+
+    function controllerOf(uint256 agentId) public view returns (address c) {
+        (, c) = _controller(agentId);
+    }
+
+    // ---------------------------------------------------------------- epochs
+    function epochOf(uint256 agentId) public view returns (uint64) {
+        State memory st = _s[agentId];
+        (bool ok, address c) = _controller(agentId);
+        if (!ok) return st.epoch;                                   // unreadable: report what was recorded, never a manufactured change
+        return (st.epoch == 0 || c != st.controller) ? st.epoch + 1 : st.epoch;
+    }
+
+    function isStale(uint256 agentId) external view returns (bool) {
+        State memory st = _s[agentId];
+        (bool ok, address c) = _controller(agentId);
+        return ok && st.epoch != 0 && c != st.controller;
+    }
+
+    function epochAt(uint256 agentId, uint64 t) external view returns (uint64) {
+        uint64[] storage ts = _changeTimes[agentId];
+        uint256 lo; uint256 hi = ts.length;                  // binary search: the number of recorded changes at or before t
+        while (lo < hi) { uint256 mid = (lo + hi) / 2; if (ts[mid] <= t) lo = mid + 1; else hi = mid; }
+        return uint64(lo);      // 0 = before the first recorded epoch
+    }
+
+    function sync(uint256 agentId) public returns (uint64) {
+        State storage st = _s[agentId];
+        (bool ok, address c) = _controller(agentId);
+        if (!ok) revert Unreadable();
+        if (st.epoch == 0 || c != st.controller) {
+            address prev = st.controller;
+            st.epoch += 1; st.controller = c;
+            _changeTimes[agentId].push(uint64(block.timestamp));
+            emit ControlChanged(agentId, st.epoch, c, prev);
+        }
+        return st.epoch;
+    }
+
+    // ---------------------------------------------------------------- epoch-bound operators
+    function grantOperator(uint256 agentId, address operator, bytes32 scope, uint64 expiresAt) external {
+        uint64 e = sync(agentId);
+        if (msg.sender != _s[agentId].controller || msg.sender == address(0)) revert NotController();
+        if (expiresAt <= block.timestamp || expiresAt > block.timestamp + 365 days) revert BadExpiry();
+        _grants[agentId][operator][scope] = Grant(e, expiresAt);
+        _opChanges[agentId] += 1;
+        emit OperatorGranted(agentId, operator, scope, e, expiresAt);
+    }
+
+    function revokeOperator(uint256 agentId, address operator, bytes32 scope) external {
+        sync(agentId);
+        if (msg.sender != _s[agentId].controller || msg.sender == address(0)) revert NotController();
+        delete _grants[agentId][operator][scope];
+        _opChanges[agentId] += 1;
+        emit OperatorRevoked(agentId, operator, scope);
+    }
+
+    function isOperator(uint256 agentId, address operator, bytes32 scope) external view returns (bool) {
+        uint64 e = epochOf(agentId);
+        Grant memory g = _grants[agentId][operator][scope];
+        if (g.epoch == e && block.timestamp < g.expiresAt) return true;
+        if (scope == bytes32(0)) return false;
+        g = _grants[agentId][operator][bytes32(0)];                       // a valid wildcard grant covers every scope, even if a specific one went stale
+        return g.epoch == e && g.epoch != 0 && block.timestamp < g.expiresAt;
+    }
+
+    function operatorChanges(uint256 agentId) external view returns (uint256) { return _opChanges[agentId]; }
+}

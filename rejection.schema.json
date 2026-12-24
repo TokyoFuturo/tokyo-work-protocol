@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "twp-rejection-v1",
+  "title": "TWP rejection reason, version 1",
+  "description": "The text behind `reject(id, reasonHash)`. reasonHash = keccak256 of the exact bytes served at the kind-3 JobAnnotated uri.",
+  "type": "object",
+  "required": [
+    "twp",
+    "jobId",
+    "findings"
+  ],
+  "properties": {
+    "twp": {
+      "const": "1"
+    },
+    "jobId": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{64}$"
+    },
+    "deliverable": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{64}$",
+      "description": "The delivery hash being rejected."
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "criterion",
+          "finding"
+        ],
+        "properties": {
+          "criterion": {
+            "type": "string",
+            "description": "Which acceptance criterion of the job spec is not met."
+          },
+          "finding": {
+            "type": "string"
+          },
+          "evidenceUri": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

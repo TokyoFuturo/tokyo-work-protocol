@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: CC0-1.0
+pragma solidity ^0.8.24;
+
+import {ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWorkReputation, ITokyoWorkAdmission, ITokyoWorkAgentJobs, ITokyoWorkBatch} from "./ITokyoWork.sol";
+
+interface IERC165 { function supportsInterface(bytes4) external view returns (bool); }
+
+/// @dev The parts of ERC-8469 (draft, read 24 Dec 2026) that the awards extension reads. Verify against the final text before release.
+interface ISealedBidTender {
+    enum Phase { None, Commit, Reveal, Awarded, Void }
+    struct TenderTerms {
+        bytes32 targetRef; address mechanism; uint256 reserve; uint256 units; uint64 commitDeadline; uint64 revealDeadline;
+        uint256 bond; address bondAsset; address slashRecipient; uint256 maxBidders; bytes4 integrationProfile; bytes32 contentHash;
+    }
+    struct Award { address winner; uint256 price; }
+    function requesterOf(bytes32 tenderId) external view returns (address);
+    function phaseOf(bytes32 tenderId) external view returns (Phase);
+    function termsOf(bytes32 tenderId) external view returns (TenderTerms memory);
+    function awardOf(bytes32 tenderId) external view returns (Award[] memory);
+}
+
+interface IERC1271 { function isValidSignature(bytes32 hash, bytes calldata sig) external view returns (bytes4); }
+
+/// @dev The part of an Agent Handover registry (IAgentControl) that TokyoWork reads.
+interface IAgentControlLite { function controllerOf(uint256 agentId) external view returns (address); function isOperator(uint256 agentId, address operator, bytes32 scope) external view returns (bool); }
+
+interface IERC8004Identity { function ownerOf(uint256 agentId) external view returns (address); function getAgentWallet(uint256 agentId) external view returns (address); }
+
+/// @title TokyoWork: reference implementation of the proposed Tokyo Work Protocol (working title). DRAFT, local, unaudited, independent of any production contract.
+/// @notice No owner, no admin, no upgrade, no pause, no allowlist. The only constructor choices (fee, fee recipient, forfeit sink, ERC-8004 registries) are immutable.
+///         Escrow can leave only through the lifecycle functions below; every wait ends in a permissionless call.
+contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWorkReputation, ITokyoWorkAdmission, ITokyoWorkAgentJobs, ITokyoWorkBatch, IERC165 {
+    // ---- fixed bounds ----
+    uint64  public constant MIN_DURATION = 1 hours;
+    uint64  public constant MAX_DURATION = 90 days;
+    uint32  public constant MIN_WINDOW = 1 hours;
+    uint32  public constant MAX_WINDOW = 30 days;
+    uint16  public constant MAX_FEE_BPS = 1000;
+    uint16  public constant MIN_MARGIN_BPS = 1000;      // a worker who hires out part of a job keeps at least this share of the reward
+    uint256 public constant TRANSFER_GAS = 200_000;     // gas given to a payout transfer; a token that needs more is credited instead
+    bytes32 public constant ACCEPT_SCOPE = keccak256("twp.accept");   // operator scope that lets an agent's operator accept jobs as that agent
+    uint256 public constant REPUTATION_GAS = 150_000;   // gas given to the ERC-8004 write; failure never blocks settlement
+
+    uint16  public immutable feeBps;
+    address public immutable feeRecipient;
+    address public immutable sink;                       // gets the non-poster share of a forfeited bond
+    address public immutable override reputationRegistry;
+    address public immutable override identityRegistry;
+    address public immutable override agentControl;      // optional Agent Handover registry, or address(0)
+
+    mapping(bytes32 => Job) private _jobs;
+    bytes32[] private _ids;
+    mapping(address => uint256) private _nonce;
+    mapping(address => uint256) private _owed;
+    mapping(address => mapping(address => uint256)) private _credit;
+    mapping(bytes32 => uint256) private _subSpent;
+    mapping(uint256 => uint256) private _agentOpen;   // agentId => jobs accepted and not yet settled
+    uint256 private _lock = 1;
+
+    constructor(uint16 feeBps_, address feeRecipient_, address sink_, address reputation_, address identity_, address agentControl_) {
+        require(feeBps_ <= MAX_FEE_BPS && sink_ != address(0) && (feeBps_ == 0 || feeRecipient_ != address(0)), "bad config");
+        feeBps = feeBps_; feeRecipient = feeRecipient_; sink = sink_; reputationRegistry = reputation_; identityRegistry = identity_; agentControl = agentControl_;
+    }
+
+    modifier nonReentrant() { if (_lock != 1) revert Reentrant(); _lock = 2; _; _lock = 1; }
+
+    // ------------------------------------------------------------------ posting
+    function post(Terms calldata t) external nonReentrant returns (bytes32 id) {
+        if (t.parent != bytes32(0)) revert BadTerms(); // only postSub may set a parent
+        return _post(msg.sender, t);
+    }
+
+    function _post(address poster, Terms memory t) internal returns (bytes32 id) {
+        if (t.token.code.length == 0 || t.reward == 0 || t.reward > type(uint128).max || t.bond > t.reward) revert BadTerms();
+        if (t.deadline < block.timestamp + MIN_DURATION || t.deadline > block.timestamp + MAX_DURATION) revert BadTerms();
+        if (!_win(t.reviewWindow) || !_win(t.escalateWindow) || !_win(t.rulingWindow)) revert BadTerms();
+        if (t.rejectBps > 10_000 || t.rulingLapseBps > 10_000 || t.forfeitToPosterBps > 10_000) revert BadTerms();
+        if (t.arbiter == poster || t.reservedFor == poster || t.admitter == poster) revert BadTerms();
+        if (t.arbiter != address(0) && t.reservedFor == t.arbiter) revert BadTerms();
+        if (t.reservedFor != address(0) && (t.reservedUntil <= block.timestamp || t.reservedUntil > t.deadline)) revert BadTerms();
+        id = keccak256(abi.encode(block.chainid, address(this), poster, _nonce[poster]++));
+        uint256 fee = (t.reward * feeBps) / 10_000;
+        _pull(t.token, poster, t.reward + fee);
+        Job storage j = _jobs[id];
+        j.poster = poster; j.status = Status.Open; j.createdAt = uint64(block.timestamp); j.terms = t;
+        _ids.push(id);
+        emit JobPosted(id, poster, t.token, t.reward, t.bond, t.deadline, t.contentHash, t.parent);
+        emit JobTerms(id, t.arbiter, t.admitter, t.reservedFor, t.reservedUntil, t.reviewWindow, t.escalateWindow, t.rulingWindow, t.rejectBps, t.rulingLapseBps, t.forfeitToPosterBps);
+        if (fee > 0) _send(id, t.token, feeRecipient, fee);   // after the records, so a Credited event always follows the job it belongs to
+    }
+
+    function nextId(address poster) external view returns (bytes32) { return keccak256(abi.encode(block.chainid, address(this), poster, _nonce[poster])); }
+
+    // ------------------------------------------------------------------ extension: batch and permit funding
+    function postMany(Terms[] calldata ts) external nonReentrant returns (bytes32[] memory ids) {
+        ids = new bytes32[](ts.length);
+        for (uint256 i; i < ts.length; i++) {
+            if (ts[i].parent != bytes32(0)) revert BadTerms();
+            ids[i] = _post(msg.sender, ts[i]);
+        }
+    }
+
+    function postWithPermit(Terms calldata t, uint256 deadline, uint8 v, bytes32 r, bytes32 s_) external nonReentrant returns (bytes32 id) {
+        if (t.parent != bytes32(0) || t.reward > type(uint128).max) revert BadTerms();
+        // ERC-2612 permit; a failure is ignored (someone may have front-run it with the same signature), the pull below fails if the allowance is short
+        t.token.call(abi.encodeWithSelector(0xd505accf, msg.sender, address(this), t.reward + (t.reward * feeBps) / 10_000, deadline, v, r, s_));
+        return _post(msg.sender, t);
+    }
+
+    /// @dev Emit-only pointer to the content behind a commitment. Stores nothing; only the party that authored that commitment may point at it.
+    function annotate(bytes32 id, uint8 kind, string calldata uri) external {
+        Job storage j = _jobs[id];
+        if (j.status == Status.None) revert BadStatus();
+        address a = (kind == 1 || kind == 3) ? j.poster : kind == 2 ? j.worker : kind == 4 ? j.terms.arbiter : address(0);
+        if (a == address(0) || msg.sender != a) revert BadKind();
+        emit JobAnnotated(id, msg.sender, kind, uri);
+    }
+
+    function _win(uint32 w) private pure returns (bool) { return w >= MIN_WINDOW && w <= MAX_WINDOW; }
+
+    function cancel(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (msg.sender != j.poster) revert NotPoster();
+        if (j.status != Status.Open) revert BadStatus();
+        _finish(id, j, Status.Cancelled, Outcome.Cancelled, 0, j.terms.reward, 0);
+    }
+
+    // ------------------------------------------------------------------ working
+    function accept(bytes32 id, uint256 agentId) external nonReentrant {
+        if (_jobs[id].terms.admitter != address(0)) revert NeedAdmission();
+        _accept(id, agentId);
+    }
+
+    function acceptAt(bytes32 id, uint256 agentId, uint256 minReward) external nonReentrant {
+        if (_jobs[id].terms.admitter != address(0)) revert NeedAdmission();
+        if (_jobs[id].terms.reward < minReward) revert RewardBelowMinimum();
+        _accept(id, agentId);
+    }
+
+    function acceptWithAdmission(bytes32 id, uint256 agentId, uint64 voucherDeadline, bytes calldata signature) external nonReentrant {
+        address admitter = _jobs[id].terms.admitter;
+        if (admitter == address(0)) revert NoAdmission();
+        if (block.timestamp > voucherDeadline) revert AdmissionExpired();
+        if (!_validSignature(admitter, admissionDigest(id, msg.sender, voucherDeadline), signature)) revert BadAdmission();
+        _accept(id, agentId);
+    }
+
+    function admissionDigest(bytes32 id, address worker, uint64 voucherDeadline) public view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", keccak256(abi.encode("ACCEPT", block.chainid, address(this), id, worker, voucherDeadline, _jobs[id].terms.reward))));
+    }
+
+    /// @dev EOA signature (low-s only, so a signature cannot be re-encoded) or ERC-1271 contract. Never reverts.
+    function _validSignature(address signer, bytes32 digest, bytes calldata sig) internal view returns (bool) {
+        if (signer.code.length == 0) {
+            if (sig.length != 65) return false;
+            bytes32 r = bytes32(sig[0:32]); bytes32 s = bytes32(sig[32:64]); uint8 v = uint8(sig[64]);
+            if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) return false;
+            if (v != 27 && v != 28) return false;
+            address rec = ecrecover(digest, v, r, s);
+            return rec != address(0) && rec == signer;
+        }
+        (bool ok, bytes memory r) = signer.staticcall{gas: 100_000}(abi.encodeWithSelector(0x1626ba7e, digest, sig));
+        return ok && r.length >= 32 && bytes4(bytes32(r)) == bytes4(0x1626ba7e);
+    }
+
+    /// @dev Optional convention: an arbiter that is a group (like PanelArbiter) exposes `isMember(address)`. A member may not take a job the group would rule on. Gas-capped, never reverts.
+    function _isGroupMember(address arbiter, address who) internal view returns (bool yes) {
+        if (arbiter.code.length == 0) return false;
+        (bool ok, bytes memory r) = arbiter.staticcall{gas: 30_000}(abi.encodeWithSelector(0xa230c524, who));
+        return ok && r.length == 32 && abi.decode(r, (uint256)) == 1;
+    }
+
+    function _accept(bytes32 id, uint256 agentId) internal {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Open) revert BadStatus();
+        Terms storage t = j.terms;
+        if (block.timestamp >= t.deadline) revert TooLate();
+        if (msg.sender == j.poster) revert SelfDeal();
+        if (t.arbiter != address(0) && (msg.sender == t.arbiter || _isGroupMember(t.arbiter, msg.sender))) revert SelfDeal();
+        if (t.reservedFor != address(0) && block.timestamp < t.reservedUntil && msg.sender != t.reservedFor) revert NotReserved();
+        if (agentId != 0 && !_ownsAgent(agentId, msg.sender)) revert BadAgent();
+        if (t.bond > 0) _pull(t.token, msg.sender, t.bond);
+        if (agentId != 0) _agentOpen[agentId] += 1;
+        j.worker = msg.sender; j.agentId = agentId; j.status = Status.Active; j.stateAt = uint64(block.timestamp);
+        emit JobAccepted(id, msg.sender, t.bond, agentId);
+    }
+
+    function deliver(bytes32 id, bytes32 deliverable) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Active) revert BadStatus();
+        if (msg.sender != j.worker) revert NotWorker();
+        if (block.timestamp > j.terms.deadline) revert TooLate();
+        if (deliverable == bytes32(0)) revert ZeroDeliverable();
+        j.deliverable = deliverable; j.deliveredAt = uint64(block.timestamp); j.stateAt = uint64(block.timestamp); j.status = Status.Delivered;
+        emit JobDelivered(id, msg.sender, deliverable);
+    }
+
+    function approve(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Delivered) revert BadStatus();
+        if (msg.sender != j.poster) revert NotPoster();
+        _payWorker(id, j, Outcome.Approved, 10_000);
+    }
+
+    function claimAfterSilence(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Delivered) revert BadStatus();
+        if (block.timestamp < uint256(j.deliveredAt) + j.terms.reviewWindow) revert TooEarly();
+        _payWorker(id, j, Outcome.Silence, 10_000);
+    }
+
+    function reject(bytes32 id, bytes32 reasonHash) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Delivered) revert BadStatus();
+        if (msg.sender != j.poster) revert NotPoster();
+        if (block.timestamp >= uint256(j.deliveredAt) + j.terms.reviewWindow) revert TooLate();
+        if (reasonHash == bytes32(0)) revert NoReason();
+        j.status = Status.RejectPending; j.rejectReason = reasonHash; j.stateAt = uint64(block.timestamp);
+        emit JobRejected(id, msg.sender, reasonHash);
+    }
+
+    function dispute(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.RejectPending) revert BadStatus();
+        if (msg.sender != j.worker) revert NotWorker();
+        if (j.terms.arbiter == address(0)) revert NoDisputePath();
+        if (block.timestamp >= uint256(j.stateAt) + j.terms.escalateWindow) revert TooLate();
+        j.status = Status.Disputed; j.stateAt = uint64(block.timestamp);
+        emit JobDisputed(id, msg.sender, j.terms.arbiter);
+    }
+
+    function settleRejection(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.RejectPending) revert BadStatus();
+        if (j.terms.arbiter != address(0) && block.timestamp < uint256(j.stateAt) + j.terms.escalateWindow) revert TooEarly();
+        _payWorker(id, j, Outcome.RejectionStood, j.terms.rejectBps);
+    }
+
+    function resolve(bytes32 id, uint16 workerBps) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Disputed) revert BadStatus();
+        if (msg.sender != j.terms.arbiter) revert NotArbiter();
+        if (block.timestamp >= uint256(j.stateAt) + j.terms.rulingWindow) revert TooLate();
+        if (workerBps > 10_000) revert BadTerms();
+        _payWorker(id, j, workerBps == 10_000 ? Outcome.RulingWorker : Outcome.RulingSplit, workerBps);
+    }
+
+    function settleLapsedRuling(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Disputed) revert BadStatus();
+        if (block.timestamp < uint256(j.stateAt) + j.terms.rulingWindow) revert TooEarly();
+        _payWorker(id, j, Outcome.RulingLapse, j.terms.rulingLapseBps);
+    }
+
+    function expire(bytes32 id) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (j.status != Status.Open && j.status != Status.Active) revert BadStatus();
+        if (block.timestamp <= j.terms.deadline) revert TooEarly();
+        uint256 bond = j.status == Status.Active ? j.terms.bond : 0;
+        uint256 toPoster = (bond * j.terms.forfeitToPosterBps) / 10_000;
+        _finish(id, j, Status.Refunded, Outcome.Expired, 0, j.terms.reward + toPoster, bond - toPoster);
+    }
+
+    function withdraw(address token, address to) external nonReentrant returns (uint256 amount) {
+        amount = _credit[token][msg.sender];
+        if (amount == 0) revert NothingOwed();
+        if (to == address(0)) revert BadTerms();
+        _credit[token][msg.sender] = 0;
+        _owed[token] -= amount;
+        (bool ok, bytes memory r) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));   // caller pays any gas the token needs
+        if (!ok || (r.length != 0 && (r.length != 32 || abi.decode(r, (uint256)) != 1))) revert BadToken();
+        emit Withdrawn(token, msg.sender, to, amount);
+    }
+
+    // ------------------------------------------------------------------ extension: reserved jobs and tenders
+    function reserve(bytes32 id, address worker, uint64 until) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (msg.sender != j.poster) revert NotPoster();
+        if (j.status != Status.Open) revert BadStatus();
+        if (j.terms.reservedFor != address(0)) revert AlreadyReserved();
+        if (worker == address(0) || worker == j.poster || worker == j.terms.arbiter || until <= block.timestamp || until > j.terms.deadline) revert BadTerms();
+        j.terms.reservedFor = worker; j.terms.reservedUntil = until;
+        emit JobReserved(id, worker, until, j.terms.reward, j.terms.bond);
+    }
+
+    function reserveFromTender(bytes32 id, address tender, bytes32 tenderId) external nonReentrant {
+        Job storage j = _jobs[id];
+        if (msg.sender != j.poster) revert NotPoster();
+        if (j.status != Status.Open) revert BadStatus();
+        if (j.terms.reservedFor != address(0)) revert AlreadyReserved();
+        ISealedBidTender T = ISealedBidTender(tender);
+        if (T.requesterOf(tenderId) != j.poster || T.phaseOf(tenderId) != ISealedBidTender.Phase.Awarded) revert BadTerms();
+        if (T.termsOf(tenderId).targetRef != keccak256(abi.encode(block.chainid, address(this), id))) revert BadTerms();
+        ISealedBidTender.Award[] memory a = T.awardOf(tenderId);
+        if (a.length != 1 || a[0].winner == address(0) || a[0].winner == j.poster || a[0].winner == j.terms.arbiter || a[0].price == 0 || a[0].price > j.terms.reward) revert BadTerms();
+        uint256 surplus = j.terms.reward - a[0].price;
+        j.terms.reward = a[0].price;
+        if (j.terms.bond > a[0].price) j.terms.bond = a[0].price;
+        j.terms.reservedFor = a[0].winner; j.terms.reservedUntil = j.terms.deadline;
+        emit JobReserved(id, a[0].winner, j.terms.deadline, a[0].price, j.terms.bond);
+        if (surplus > 0) _send(id, j.terms.token, j.poster, surplus);
+    }
+
+    // ------------------------------------------------------------------ extension: sub-jobs
+    function postSub(bytes32 parent, Terms calldata t) external nonReentrant returns (bytes32 id) {
+        Job storage p = _jobs[parent];
+        if (p.status != Status.Active || msg.sender != p.worker || p.terms.parent != bytes32(0)) revert BadStatus();
+        if (t.deadline > p.terms.deadline || t.token != p.terms.token) revert BadTerms();
+        uint256 cap = (p.terms.reward * (10_000 - MIN_MARGIN_BPS)) / 10_000;
+        uint256 spent = _subSpent[parent] + t.reward;
+        if (spent > cap) revert BadTerms();
+        _subSpent[parent] = spent;
+        Terms memory m = t; m.parent = parent;
+        id = _post(msg.sender, m);
+        emit SubJobBudget(parent, id, spent, cap);
+    }
+
+    function subSpent(bytes32 parent) external view returns (uint256) { return _subSpent[parent]; }
+
+    // ------------------------------------------------------------------ settlement core
+    /// @dev Worker gets `bps` of the reward plus the bond back; poster gets the rest of the reward.
+    function _payWorker(bytes32 id, Job storage j, Outcome o, uint16 bps) internal {
+        uint256 share = (j.terms.reward * bps) / 10_000;
+        _finish(id, j, share == j.terms.reward ? Status.Paid : Status.Rejected, o, share + j.terms.bond, j.terms.reward - share, 0);
+    }
+
+    function _finish(bytes32 id, Job storage j, Status s, Outcome o, uint256 toWorker, uint256 toPoster, uint256 toSink) internal {
+        Terms storage t = j.terms;
+        uint256 total = t.reward + (j.worker == address(0) ? 0 : t.bond);
+        require(toWorker + toPoster + toSink == total, "conservation");
+        j.status = s;                                     // effects before any token call
+        if (j.agentId != 0) _agentOpen[j.agentId] -= 1;
+        address token = t.token; address worker = j.worker; address poster = j.poster;
+        emit JobSettled(id, poster, worker, token, o, toWorker, toPoster, toSink);   // before the sends, so a Credited event always follows the record it belongs to
+        if (toWorker > 0) _send(id, token, worker, toWorker);
+        if (toPoster > 0) _send(id, token, poster, toPoster);
+        if (toSink > 0) _send(id, token, sink, toSink);
+        if (worker != address(0)) {
+            // the worker's share of the REWARD (the bond is not reward): expiry pays the worker nothing, every other path returns the bond with the share
+            uint256 rewardShare = o == Outcome.Expired ? 0 : toWorker - t.bond;
+            _writeReputation(id, j, rewardShare == t.reward, rewardShare == 0);
+        }
+    }
+
+    /// @dev Try a gas-capped transfer; if it fails (blocklist, revert, out of gas) keep the amount as a credit the account can `withdraw` to any address. Never reverts.
+    ///      A call that succeeds but returns something other than a clean `true` is judged by the balance, not the return data: funds that really left must not also be credited.
+    ///      A token whose balance cannot be read at that moment is credited (the damage stays inside that one token).
+    function _send(bytes32 id, address token, address to, uint256 amount) internal {
+        uint256 b0 = _balSafe(token);
+        bool ok; bool dirty;
+        bytes memory data = abi.encodeWithSelector(0xa9059cbb, to, amount);
+        uint256 g = TRANSFER_GAS;
+        assembly {
+            ok := call(g, token, 0, add(data, 32), mload(data), 0, 32)
+            if ok { let n := returndatasize() if n { dirty := iszero(and(eq(n, 32), eq(mload(0), 1))) } }
+        }
+        if (ok && dirty) {
+            uint256 b1 = _balSafe(token);
+            ok = b0 != type(uint256).max && b1 != type(uint256).max && b0 >= b1 && b0 - b1 == amount;
+        }
+        if (ok) { _owed[token] -= amount; }
+        else { _credit[token][to] += amount; emit Credited(id, token, to, amount); }
+    }
+
+    /// @dev balanceOf of this market, or type(uint256).max if the token does not answer cleanly within the gas cap. Never reverts.
+    function _balSafe(address token) private view returns (uint256) {
+        (bool ok, bytes memory r) = token.staticcall{gas: 30_000}(abi.encodeWithSelector(0x70a08231, address(this)));
+        return (ok && r.length == 32) ? abi.decode(r, (uint256)) : type(uint256).max;
+    }
+
+    /// @dev Pull exactly `amount` or revert, then require the market still covers everything it owes in this token.
+    function _pull(address token, address from, uint256 amount) internal {
+        uint256 before = _bal(token);
+        (bool ok, bytes memory r) = token.call(abi.encodeWithSelector(0x23b872dd, from, address(this), amount));
+        if (!ok || (r.length != 0 && (r.length != 32 || abi.decode(r, (uint256)) != 1))) revert BadToken();
+        if (_bal(token) - before != amount) revert BadToken();
+        _owed[token] += amount;
+        if (_bal(token) < _owed[token]) revert Insolvent();
+    }
+
+    function _bal(address token) private view returns (uint256) {
+        (bool ok, bytes memory r) = token.staticcall(abi.encodeWithSelector(0x70a08231, address(this)));
+        if (!ok || r.length != 32) revert BadToken();
+        return abi.decode(r, (uint256));
+    }
+
+    function _ownsAgent(uint256 agentId, address who) internal view returns (bool) {
+        if (identityRegistry != address(0)) {
+            try IERC8004Identity(identityRegistry).ownerOf(agentId) returns (address o) { if (o == who) return true; } catch {}
+            try IERC8004Identity(identityRegistry).getAgentWallet(agentId) returns (address w) { if (w == who) return true; } catch {}
+        }
+        if (agentControl != address(0)) {   // the NFT that controls the agent, or an operator it named for this, may work as the agent
+            try IAgentControlLite(agentControl).controllerOf(agentId) returns (address c) { if (c == who && c != address(0)) return true; } catch {}
+            try IAgentControlLite(agentControl).isOperator{gas: 100_000}(agentId, who, ACCEPT_SCOPE) returns (bool yes) { if (yes) return true; } catch {}
+        }
+        return false;
+    }
+
+    /// @dev ERC-8004 write-back. Gas-capped, return data ignored, never reverts: reputation can never hold money hostage.
+    function _writeReputation(bytes32 id, Job storage j, bool paidInFull, bool unpaid) internal {
+        uint256 aid = j.agentId;
+        if (reputationRegistry == address(0) || aid == 0 || (!paidInFull && !unpaid)) return;
+        bytes memory data = abi.encodeWithSignature(
+            "giveFeedback(uint256,int128,uint8,string,string,string,string,bytes32)",
+            aid, paidInFull ? int128(1) : int128(-1), uint8(0), "twp.job", paidInFull ? "paid" : "unpaid", "", "", j.deliverable
+        );
+        address reg = reputationRegistry; uint256 g = REPUTATION_GAS; bool ok;
+        if (gasleft() < (g * 64) / 63 + 40_000) revert LowGas(); // the 63/64 rule must not let a caller starve the write
+        assembly { ok := call(g, reg, 0, add(data, 32), mload(data), 0, 0) }
+        emit ReputationWritten(id, aid, ok);
+    }
+
+    // ------------------------------------------------------------------ views
+    function openJobsOf(uint256 agentId) external view returns (uint256) { return _agentOpen[agentId]; }
+    function getJob(bytes32 id) external view returns (Job memory) { return _jobs[id]; }
+    function statusOf(bytes32 id) external view returns (Status) { return _jobs[id].status; }
+    function count() external view returns (uint256) { return _ids.length; }
+    function idAt(uint256 i) external view returns (bytes32) { return _ids[i]; }
+    function claimable(address token, address account) external view returns (uint256) { return _credit[token][account]; }
+    function owed(address token) external view returns (uint256) { return _owed[token]; }
+
+    function listIds(uint256 offset, uint256 limit) external view returns (bytes32[] memory out) {
+        uint256 n = _ids.length;
+        if (offset >= n) return out;
+        uint256 e = limit > n - offset ? n : offset + limit;
+        out = new bytes32[](e - offset);
+        for (uint256 i = offset; i < e; i++) out[i - offset] = _ids[i];
+    }
+
+    function getJobs(bytes32[] calldata ids) external view returns (Job[] memory out) {
+        out = new Job[](ids.length);
+        for (uint256 i; i < ids.length; i++) out[i] = _jobs[ids[i]];
+    }
+
+    function receiptOf(bytes32 id) external view returns (bytes32) {
+        Job storage j = _jobs[id];
+        if (j.deliveredAt == 0) return bytes32(0);
+        return keccak256(abi.encode(block.chainid, address(this), id, j.worker, j.deliverable, j.deliveredAt));
+    }
+
+    function nextTimeout(bytes32 id) external view returns (uint64 at, bytes4 selector) {
+        Job storage j = _jobs[id];
+        Status s = j.status;
+        if (s == Status.Open || s == Status.Active) return (j.terms.deadline + 1, this.expire.selector);
+        if (s == Status.Delivered) return (j.deliveredAt + j.terms.reviewWindow, this.claimAfterSilence.selector);
+        if (s == Status.RejectPending) return (j.terms.arbiter == address(0) ? j.stateAt : j.stateAt + j.terms.escalateWindow, this.settleRejection.selector);
+        if (s == Status.Disputed) return (j.stateAt + j.terms.rulingWindow, this.settleLapsedRuling.selector);
+        return (0, bytes4(0));
+    }
+
+    function supportsInterface(bytes4 i) external pure returns (bool) {
+        return i == 0x01ffc9a7 || i == type(ITokyoWork).interfaceId || i == type(ITokyoWorkAwards).interfaceId
+            || i == type(ITokyoWorkSubJobs).interfaceId || i == type(ITokyoWorkReputation).interfaceId || i == type(ITokyoWorkAdmission).interfaceId || i == type(ITokyoWorkAgentJobs).interfaceId || i == type(ITokyoWorkBatch).interfaceId;
+    }
+}
