@@ -1,7 +1,7 @@
 ---
 eip: <to be assigned>
 title: Agent Handover
-description: Control epochs, epoch-bound operators and an atomic, snapshot-checked sale for ERC-8004 agents controlled by an NFT.
+description: Control epochs, epoch-bound operators and a snapshot-checked, single-transaction sale for ERC-8004 agents controlled by an NFT.
 author: Tokyo Futuro (@TokyoFuturo)
 discussions-to: <to be created after approval>
 status: Draft
@@ -14,7 +14,7 @@ requires: 165, 721, 2981, 8004, 8217
 
 ## Abstract
 
-[ERC-8004](./eip-8004.md) gives an agent an on-chain identity that is an [ERC-721](./eip-721.md). [ERC-8217](./eip-8217.md) (Draft) binds that identity to a controlling NFT. Neither says what happens to the agent's authority, delegated keys and in-flight work when control of the NFT changes hands: ERC-8004 clears only the agent wallet on transfer, and ERC-8217 states that it "does not standardize authorization rules inside the binding contract". This draft defines (1) a **control epoch**, a counter of how many controllers an agent has had, with timestamps; (2) **epoch-bound operators**, delegations that stop working automatically when the epoch changes; (3) an **atomic sale** in which the buyer commits to a hash of the agent's state, and the purchase reverts if that state changed; and (4) a one-function interface by which a work market reports an agent's open jobs so a sale can refuse while work is in flight. It does not define how an NFT points to an agent, holds no keys, and has no owner, admin or upgrade path.
+[ERC-8004](./eip-8004.md) gives an agent an on-chain identity that is an [ERC-721](./eip-721.md). [ERC-8217](./eip-8217.md) (Draft) binds that identity to a controlling NFT. Neither says what happens to the agent's authority, delegated keys and in-flight work when control of the NFT changes hands: ERC-8004 clears only the agent wallet on transfer, and ERC-8217 states that it "does not standardize authorization rules inside the binding contract". This draft defines (1) a **control epoch**, a counter of how many controllers an agent has had, with timestamps; (2) **epoch-bound operators**, delegations that stop working automatically when the epoch changes; (3) a **single-transaction sale** in which the buyer commits to a hash of the agent's state, and the purchase reverts if that state changed; and (4) a one-function interface by which a work market reports an agent's open jobs so a sale can refuse while work is in flight. It does not define how an NFT points to an agent, holds no keys, and has no owner, admin or upgrade path.
 
 ## Motivation
 
@@ -49,7 +49,7 @@ For an unsupported agent `controlToken` reverts (`Unsupported`), `controllerOf` 
 
 The controller MAY grant an operator for a `scope` (`bytes32`, application-defined; `0` is a wildcard) until `expiresAt` (in the future, at most 365 days). The grant stores the epoch in force. `isOperator(agentId, operator, scope)` returns true only if a grant for that exact scope, or a wildcard grant (scope 0), exists, was made in the **current** epoch, and has not expired; a stale specific grant does not hide a valid wildcard. `revokeOperator(scope)` removes only the grant stored under that scope: revoking a specific scope does not remove a wildcard grant (revoke scope 0 for that). A grant therefore dies when control changes hands, and it does not come back if the NFT returns to its earlier owner. Only the controller (after `sync`) can grant or revoke; both operations increment `operatorChanges(agentId)`, which the snapshot (section 4) includes. Applications that rely on an operator MUST call `isOperator` at use time; nothing here forces other contracts to do so.
 
-### 4. Atomic sale and snapshot
+### 4. Single-transaction sale and snapshot
 
 `snapshotOf(agentId, markets[], metadataKeys[])` is the hash `keccak256(abi.encode(who, state, work, listing))` of four 32-byte hashes, each defined exactly as follows (an implementation that hashes differently is not conforming, because a buyer's client must be able to compute the same value off chain):
 
@@ -58,9 +58,20 @@ The controller MAY grant an operator for a `scope` (`bytes32`, application-defin
 - `work = keccak256(abi.encode(markets, open))`, where `open[i]` is `openJobsOf(agentId)` of `markets[i]`. A market that cannot answer MUST make the call revert (`OpenJobs` or `BadListing`): an unanswered market is not vouched for.
 - `listing = keccak256(abi.encode(seller, token, price, expiresAt, onlyBuyer))` of the live listing (all zero if none).
 
+**Test vector.** Inputs: chain id 4663, sale `0x1111…1111`, agent id 7, control token `0x2222…2222` id 99, controller `0x3333…3333`, ERC-8004 token owner `0x4444…4444`, `bindingHash` `0x00…ab`, epoch 2, operator changes 3, agent wallet `0x4444…4444`; `tokenURI` returns the ABI-encoded string `"ipfs://good"`; one listed key `"k"` whose `getMetadata` returns the ABI-encoded bytes `0xdeadbeef`; markets `[0x1111…1111, 0x2222…2222]` reporting 0 and 1 open jobs; listing (seller `0x3333…3333`, token `0x2222…2222`, price 1000000, expiry timestamp 1800086400, no `onlyBuyer`). Results (computed with `cast`, not with the reference code):
+
+- `who = 0x6dcf85fcb29c2e1d37f7324ffd4fadf5f2483445a7ef1acf948bcacde13da4d4`
+- `state = 0x3d405c89dbb5ec2c712a50779b195527809f430e38709574352a116f7dcf36f9`
+- `work = 0x523c25f3c2e2bddbedc3b1f0d1e4791ab725fe7546ddf559fb9427b787399814`
+- `listing = 0x807d9c4091b896e03122529406b298c7834027480acbe0f071dd2a71e1d8690f`
+- `snapshot = 0x84cf6cd5bcfcc40cd9c7d54069d47b030d39cd45211ffe0f59b31e863374ac0e`
+
+The reference repeats this in `test/SnapshotVectors.t.sol`.
+
 - `list(agentId, token, price, expiresAt, onlyBuyer)`: the controller lists (`token == address(0)` means the price is in ETH), having approved the sale contract for the control token (ERC-721 approval or approval-for-all). Expiry is at most 30 days. The sale contract MUST NOT take custody of the NFT.
 - `buy(agentId, expectedSnapshot, markets, metadataKeys, maxPrice)` (payable): the buyer's call MUST revert unless: the listing is live and not expired; the buyer is allowed (`onlyBuyer`) and is not the seller; `price ≤ maxPrice`; the seller is still the controller; the live snapshot (computed with the same `markets` and `metadataKeys`) equals `expectedSnapshot`; and **no listed market reports an open job**. When the control token is a bound NFT (it is not the ERC-8004 token itself), the seller MUST also own the ERC-8004 token (`AgentTokenNotWithSeller`), MUST have approved the sale contract for it (`NotApproved`), and **both tokens move to the buyer in the same call**, each move verified afterwards (`Stale` if the buyer does not end up owning it), because the owner of the ERC-8004 token keeps authority over the agent URI, metadata and wallet and a sale that left it with the seller would sell nothing. The sale pulls the price (for a token: balance-delta, no fee-on-transfer; for ETH: `msg.value` MUST equal the price and a token sale MUST receive no ETH), moves the token or tokens with `transferFrom`, syncs, emits `AgentSold`, and pays the seller. If the payment to the seller cannot be sent (a token that refuses, or an ETH recipient that reverts or burns gas) it MUST become a credit that the seller can withdraw to any address, and it MUST NOT block the sale; the ETH send is capped in gas. A reentrancy lock MUST cover every state-changing function.
-- `cancel(agentId)`: the seller at any time; anyone once the listing has expired or the seller no longer controls the agent.
+- `cancel(agentId)`: the seller at any time; anyone once the listing has expired, or when the seller no longer controls the agent *and the controller can be read*. If the controller is unreadable (an unsupported or re-pointed binding), a stranger MUST NOT be able to cancel a live listing.
+- **Check order and what is pinned.** A `buy` MUST compare the snapshot before it moves any money, and MUST compare the URI and listed-metadata hash again after the payment and handover steps, reverting `Stale` if they changed, so that a payment token or control NFT that calls back cannot change what the buyer paid for. If the price token or control NFT is hostile, the sale can fail; it cannot succeed with different content than the snapshot. A single-transaction sale is not a trust-free sale: the contracts it calls (the price token, the control NFT, the ERC-8004 registry, the binding) are part of what the buyer trusts.
 - Because the epoch and the operator count are in the snapshot, any operator change, any wallet change and any new job after the buyer read the snapshot make the purchase fail; the buyer re-reads, decides, and tries again. The epoch change at sale voids every operator the seller granted.
 
 ### 5. Work markets
@@ -78,7 +89,7 @@ The Solidity below is normative; where the reference implementation disagrees wi
 // SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.24;
 
-/// @title Agent Handover: control epochs, epoch-bound operators and an atomic sale for ERC-8004 agents controlled by an NFT.
+/// @title Agent Handover: control epochs, epoch-bound operators and a single-transaction sale for ERC-8004 agents controlled by an NFT.
 /// @notice Working title "Tokyo Agent Handover" (TAH). Draft, unaudited, not submitted. Number-free.
 ///         It does not define how an NFT points to an agent (ERC-8004 and ERC-8217 do that). It defines what happens to the agent when control of that NFT changes hands.
 interface IAgentControl {
@@ -147,7 +158,7 @@ interface IAgentSale {
     /// @notice `token == address(0)` lists the agent for ETH.
     function list(uint256 agentId, address token, uint256 price, uint64 expiresAt, address onlyBuyer) external;
     function cancel(uint256 agentId) external;
-    /// @notice Atomic purchase. Reverts unless the live snapshot (which includes the listing's token and price) equals `expectedSnapshot`, no listed market reports an open job, and `price <= maxPrice`. For an agent controlled through a bound NFT the seller MUST own the ERC-8004 token as well, and both tokens move to the buyer in this call (the seller approves the sale contract for both). `token == address(0)` means ETH: send exactly `price` as `msg.value`; for any other token `msg.value` MUST be zero.
+    /// @notice Single-transaction purchase. Reverts unless the live snapshot (which includes the listing's token and price) equals `expectedSnapshot`, no listed market reports an open job, and `price <= maxPrice`. For an agent controlled through a bound NFT the seller MUST own the ERC-8004 token as well, and both tokens move to the buyer in this call (the seller approves the sale contract for both). `token == address(0)` means ETH: send exactly `price` as `msg.value`; for any other token `msg.value` MUST be zero.
     function buy(uint256 agentId, bytes32 expectedSnapshot, address[] calldata markets, string[] calldata metadataKeys, uint256 maxPrice) external payable;
     function owed(address token) external view returns (uint256);
     function claimable(address token, address account) external view returns (uint256);
@@ -184,6 +195,9 @@ Works with any ERC-8004 registry and, optionally, an ERC-8217 singleton. An agen
 - **Epoch precision, and a known limit.** An unsynced transfer has no timestamp; history is exact only for synced changes. Worse, if the NFT goes from A to B and back to A with nobody calling anything in between, the epoch does not change and A's old operator grants work again, because plain ERC-721 gives no hook that could detect it (pinned by a test). The sale path always syncs, so a sale cannot be undone this way; anyone relying on operator death for security SHOULD run a keeper that calls `sync` regularly, and applications SHOULD check `isStale`.
 - **Who holds the ERC-8004 token of a bound agent is not defined by ERC-8217,** which says it standardizes discovery only. This draft therefore requires the seller to own that token and moves it together with the control token in the same purchase; a seller who keeps it parked with a second address cannot sell. If real deployments keep the registration with the original registrant, such sales are refused until the question is settled with the ERC-8217 authors; this is the main open question on integration.
 - **The snapshot is an allow-list.** It covers what is listed in section 4 and nothing else; the listing's token and price are covered (a relist in another token voids it), but off-chain state, ERC-6551 account contents and unlisted metadata keys are not.
+- **Epoch 0 and timestamps.** Epoch 0 is the state before the first sync; `isStale` is false until a first sync has been recorded, and a client SHOULD sync once before relying on epoch history. Timestamps are the block time of the sync, not of the transfer.
+- **Same-registry binding.** An agent whose control token is another token of the same ERC-8004 registry is a bound agent; the sale moves both tokens and requires the seller to hold both approvals.
+- **Operators stop when control cannot be read.** `isOperator` is false while the controller is unreadable, burned or re-pointed to an unsupported standard.
 - **Hostile NFT or binding contracts.** The controller is read with gas-capped static calls and treated as untrusted data. A seller-chosen control token that lies in `ownerOf` can make a listing meaningless; buyers SHOULD check which contracts a listing refers to.
 - **Griefing.** An agent bound under an unsupported standard has no controller in this version: nobody can grant operators or list it, and `isOperator` is false. Only someone able to create that binding can cause this. A binding contract that reverts for a reason other than `UnknownAgent` has the same effect and is never treated as "unbound".
 - **A seller who lists fewer markets than exist** gets a snapshot that vouches for less; the buyer's client chooses the list. Hostile or very slow `tokenURI` or `getMetadata` implementations make a sale revert; they cannot make it succeed with a wrong value.
