@@ -21,7 +21,7 @@ contract Erc8183ReadAdapterTest is Test {
     }
     function _post(address reservedFor, address arbiter) internal returns (bytes32 id) {
         I.Terms memory t = I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, arbiter: arbiter, admitter: address(0), reservedFor: reservedFor, reservedUntil: reservedFor == address(0) ? 0 : uint64(block.timestamp + 1 days), contentHash: keccak256("spec"), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: arbiter == address(0) ? 0 : 5000, forfeitToPosterBps: 0, arbiter: arbiter, admitter: address(0), reservedFor: reservedFor, reservedUntil: reservedFor == address(0) ? 0 : uint64(block.timestamp + 1 days), contentHash: keccak256("spec"), parent: bytes32(0)});
         vm.prank(poster); id = m.post(t);
     }
 

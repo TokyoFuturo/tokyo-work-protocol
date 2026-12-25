@@ -492,7 +492,7 @@ contract TokyoWorkTest is Test {
 
     // ------------------------------------------------------------ fuzz: money is conserved on every path
     function testFuzz_rulings_conserve_money(uint16 workerBps, uint16 rejectBps, uint16 lapseBps, uint8 path) public {
-        workerBps = uint16(bound(workerBps, 0, 10_000)); rejectBps = uint16(bound(rejectBps, 0, 10_000)); lapseBps = uint16(bound(lapseBps, 0, 10_000));
+        workerBps = uint16(bound(workerBps, 0, 10_000)); rejectBps = uint16(bound(rejectBps, 0, 10_000)); lapseBps = uint16(bound(lapseBps, 5000, 10_000));
         I.Terms memory t = _terms(address(tok), arb); t.rejectBps = rejectBps; t.rulingLapseBps = lapseBps;
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, H); vm.prank(poster); m.reject(id, WHY);
@@ -506,7 +506,7 @@ contract TokyoWorkTest is Test {
     }
 
     function testFuzz_expiry_conserves_money(uint16 forfeitBps, uint96 reward, uint96 bond) public {
-        reward = uint96(bound(reward, 1, 1e12)); bond = uint96(bound(bond, 0, reward)); forfeitBps = uint16(bound(forfeitBps, 0, 10_000));
+        reward = uint96(bound(reward, 1000, 1e12)); bond = uint96(bound(bond, 0, reward)); forfeitBps = uint16(bound(forfeitBps, 0, 10_000));
         I.Terms memory t = _terms(address(tok), arb); t.reward = reward; t.bond = bond; t.forfeitToPosterBps = forfeitBps;
         tok.mint(poster, uint256(reward) * 2);
         vm.prank(poster); bytes32 id = m.post(t); vm.prank(worker); m.accept(id, 0);

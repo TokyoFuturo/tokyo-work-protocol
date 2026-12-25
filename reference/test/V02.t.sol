@@ -109,8 +109,14 @@ contract V02Test is Test {
         vm.prank(worker); vm.expectRevert(I.BadKind.selector); m.annotate(id, 1, "x");           // a stranger cannot attach a spec
         vm.prank(worker); vm.expectRevert(I.BadKind.selector); m.annotate(id, 2, "x");           // no worker yet
         vm.prank(worker); m.accept(id, 0);
+        vm.prank(worker); vm.expectRevert(I.BadStatus.selector); m.annotate(id, 2, "x");        // nothing delivered yet: no commitment to point at
+        vm.prank(worker); m.deliver(id, keccak256("w"));
         vm.prank(worker); m.annotate(id, 2, "ipfs://work");
         vm.prank(poster); vm.expectRevert(I.BadKind.selector); m.annotate(id, 2, "x");           // the poster cannot author a delivery
+        vm.prank(poster); vm.expectRevert(I.BadStatus.selector); m.annotate(id, 3, "x");         // nothing rejected yet
+        vm.prank(arb); vm.expectRevert(I.BadStatus.selector); m.annotate(id, 4, "x");            // no dispute yet
+        vm.prank(poster); m.reject(id, keccak256("no")); vm.prank(poster); m.annotate(id, 3, "ipfs://why");
+        vm.prank(worker); m.dispute(id);
         vm.prank(arb); m.annotate(id, 4, "ipfs://ruling");
         vm.prank(poster); vm.expectRevert(I.BadKind.selector); m.annotate(id, 9, "x");
         vm.prank(poster); vm.expectRevert(I.BadStatus.selector); m.annotate(bytes32(uint256(5)), 1, "x");
@@ -132,9 +138,10 @@ contract V02Test is Test {
         bytes32 rh = m.receiptOf(id);
         mv.set(rh, address(0xBAD), 5, 100); vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);   // wrong validator
         mv.set(rh, validator, 6, 100);      vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);   // wrong agent
-        mv.set(rh, validator, 5, 101);      vm.expectRevert(ValidationArbiter.BadResponse.selector); va.rule(id);
+        mv.set(rh, validator, 5, 101);      vm.warp(block.timestamp + 1 hours); vm.expectRevert(ValidationArbiter.BadResponse.selector); va.rule(id);
         uint256 w0 = tok.balanceOf(worker); uint256 p0 = tok.balanceOf(poster);
-        mv.set(rh, validator, 5, 70); va.rule(id);                                                  // anyone may call
+        mv.set(rh, validator, 5, 70); vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);   // a result must stand for the finality delay first
+        vm.warp(block.timestamp + 1 hours); va.rule(id);                                                  // anyone may call
         assertEq(tok.balanceOf(worker) - w0, (R * 70) / 100 + 50e6); assertEq(tok.balanceOf(poster) - p0, R - (R * 70) / 100);
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Rejected));
     }
@@ -151,12 +158,12 @@ contract V02Test is Test {
         address a = address(0xA1); address b = address(0xB1); address c = address(0xC1);
         address[] memory mem = new address[](3); mem[0] = a; mem[1] = b; mem[2] = c;
         uint16[] memory sh = new uint16[](3); sh[0] = 5000; sh[1] = 3000; sh[2] = 2000;
-        SplitWorker team = new SplitWorker(mem, sh);
+        SplitWorker team = new SplitWorker(m, mem, sh);
         bytes32 id = _post(m, address(tok), address(0));
-        tok.mint(address(team), 50e6);                                                              // members fund the bond
-        vm.prank(worker); vm.expectRevert(SplitWorker.NotMember.selector); team.accept(m, id, 0);
-        vm.prank(a); team.accept(m, id, 0);
-        vm.prank(b); team.deliver(m, id, keccak256("team work"));
+        tok.mint(a, 50e6); vm.prank(a); tok.approve(address(team), 50e6);                             // the accepting member funds the bond from their own balance
+        vm.prank(worker); vm.expectRevert(SplitWorker.NotMember.selector); team.accept(id, 0);
+        vm.prank(a); team.accept(id, 0);
+        vm.prank(b); team.deliver(id, keccak256("team work"));
         vm.prank(poster); m.approve(id);
         team.distribute(address(tok));                                                              // anyone
         assertEq(team.pending(a, address(tok)), (R + 50e6) * 5000 / 10_000);
@@ -169,9 +176,9 @@ contract V02Test is Test {
     function test_split_worker_rejects_bad_shares() public {
         address[] memory mem = new address[](2); mem[0] = address(1); mem[1] = address(2);
         uint16[] memory sh = new uint16[](2); sh[0] = 5000; sh[1] = 4000;
-        vm.expectRevert(SplitWorker.BadShares.selector); new SplitWorker(mem, sh);
+        vm.expectRevert(SplitWorker.BadShares.selector); new SplitWorker(m, mem, sh);
         sh[1] = 5000; mem[1] = address(1);
-        vm.expectRevert(SplitWorker.BadShares.selector); new SplitWorker(mem, sh);                  // duplicate member
+        vm.expectRevert(SplitWorker.BadShares.selector); new SplitWorker(m, mem, sh);                  // duplicate member
     }
 }
 

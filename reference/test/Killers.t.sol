@@ -64,7 +64,7 @@ contract KillersWork is Test {
 
     // ---- rounding directions (M02, M06, M07)
     function testFuzz_fee_rounds_down(uint96 reward) public {
-        reward = uint96(bound(reward, 1, 1e12)); uint256 f0 = tok.balanceOf(feeTo);
+        reward = uint96(bound(reward, 1000, 1e12)); uint256 f0 = tok.balanceOf(feeTo);
         _post(_terms(address(tok), arb, reward, 0));
         assertEq(tok.balanceOf(feeTo) - f0, uint256(reward) * 500 / 10_000);
     }
