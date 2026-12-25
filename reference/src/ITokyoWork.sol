@@ -136,6 +136,14 @@ interface ITokyoWork {
     function owed(address token) external view returns (uint256);
     /// @notice Verifiable receipt: keccak256(abi.encode(chainid, market, id, worker, deliverable, deliveredAt)). Zero until delivered.
     function receiptOf(bytes32 id) external view returns (bytes32);
+    /// @notice Fee on top of the reward at posting, in basis points of the reward (at most 1000), fixed at deployment. Zero if the market charges none.
+    function feeBps() external view returns (uint16);
+    /// @notice Where the fee goes; zero only if `feeBps()` is zero.
+    function feeRecipient() external view returns (address);
+    /// @notice Where the non-poster share of a forfeited bond goes, fixed at deployment.
+    function sink() external view returns (address);
+    /// @notice Share of the reward, in basis points, the worker was paid when the job ended by approval, silence, a standing rejection or a ruling (10000 = paid in full, 0 = nothing). Zero for a job that has not been settled that way (open, cancelled, expired).
+    function workerBpsOf(bytes32 id) external view returns (uint16);
 }
 
 /// @notice Extension: reserved and held jobs, and binding a job to a winning sealed bid (ERC-8469 style tender).

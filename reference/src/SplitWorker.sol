@@ -10,6 +10,7 @@ interface IERC20Min { function transfer(address, uint256) external returns (bool
 ///         Members fund the bond by sending the token to this contract before `accept`. Whatever the market pays this address (reward plus the returned bond) is divided by `distribute`, which anyone can call.
 ///         Each member then pulls their own part with `withdraw`, so one member who cannot receive the token cannot block the others.
 contract SplitWorker {
+    ITokyoWork public immutable market;           // the only market this team works in; fixed at deployment so no member can point the team's money at a fake market
     address[] public members;
     uint16[] public shares;                       // basis points, sum = 10_000
     mapping(address => bool) public isMember;
@@ -24,7 +25,8 @@ contract SplitWorker {
     error NothingPending();
     error Failed();
 
-    constructor(address[] memory members_, uint16[] memory shares_) {
+    constructor(ITokyoWork market_, address[] memory members_, uint16[] memory shares_) {
+        market = market_;
         if (members_.length == 0 || members_.length != shares_.length || members_.length > 32) revert BadShares();
         uint256 sum;
         for (uint256 i; i < members_.length; i++) {
@@ -38,16 +40,23 @@ contract SplitWorker {
     modifier onlyMember() { if (!isMember[msg.sender]) revert NotMember(); _; }
 
     // the team acts through any member; the market sees this contract as the worker
-    function accept(ITokyoWork market, bytes32 id, uint256 agentId) external onlyMember {
+    /// @dev The bond is pulled from the calling member (who must have approved this contract), never from the team's balance, and the market is approved for exactly that bond and then for nothing. The bond comes back to the team with the reward and is split by share.
+    function accept(bytes32 id, uint256 agentId) external onlyMember {
         ITokyoWork.Job memory j = market.getJob(id);
-        if (j.terms.bond > 0) IERC20Min(j.terms.token).approve(address(market), j.terms.bond);
+        uint256 bond = j.terms.bond;
+        if (bond > 0) {
+            (bool ok, bytes memory r) = j.terms.token.call(abi.encodeWithSelector(0x23b872dd, msg.sender, address(this), bond));
+            if (!ok || (r.length != 0 && !(r.length == 32 && abi.decode(r, (uint256)) == 1))) revert Failed();
+            IERC20Min(j.terms.token).approve(address(market), bond);
+        }
         market.accept(id, agentId);
+        if (bond > 0) IERC20Min(j.terms.token).approve(address(market), 0);
     }
-    function deliver(ITokyoWork market, bytes32 id, bytes32 deliverable) external onlyMember { market.deliver(id, deliverable); }
-    function dispute(ITokyoWork market, bytes32 id) external onlyMember { market.dispute(id); }
+    function deliver(bytes32 id, bytes32 deliverable) external onlyMember { market.deliver(id, deliverable); }
+    function dispute(bytes32 id) external onlyMember { market.dispute(id); }
 
     /// @notice Pull any credit the market holds for this team (a payout that could not be sent directly).
-    function claimCredit(ITokyoWork market, address token) external { market.withdraw(token, address(this)); }
+    function claimCredit(address token) external { market.withdraw(token, address(this)); }
 
     /// @notice Anyone: assign everything the team holds in `token` and has not yet assigned, by share. The last member takes the rounding remainder.
     function distribute(address token) external {

@@ -19,6 +19,8 @@ contract AgentSale is IAgentSale {
 
     modifier nonReentrant() { if (_lock != 1) revert Reentrant(); _lock = 2; _; _lock = 1; }
 
+    function supportsInterface(bytes4 i) external pure returns (bool) { return i == 0x01ffc9a7 || i == type(IAgentSale).interfaceId; }
+
     function listingOf(uint256 agentId) external view returns (Listing memory) { return _listings[agentId]; }
 
     // ---------------------------------------------------------------- snapshot
@@ -62,6 +64,11 @@ contract AgentSale is IAgentSale {
             if (!ok) revert BadListing();   // same rule as the URI: a value that cannot be read cannot be vouched for
             h = keccak256(abi.encode(h, keys[i], keccak256(r)));
         }
+    }
+
+    /// @dev URI and listed metadata only (the wallet is cleared by an ERC-8004 transfer, so it is not compared).
+    function _contentHash(uint256 agentId, string[] calldata keys) internal view returns (bytes32) {
+        return keccak256(abi.encode(_uriHash(agentId), _metaHash(agentId, keys)));
     }
 
     function _listingHash(uint256 agentId) internal view returns (bytes32) {
@@ -120,7 +127,10 @@ contract AgentSale is IAgentSale {
     function cancel(uint256 agentId) external nonReentrant {
         Listing memory l = _listings[agentId];
         if (l.seller == address(0)) revert NoListing();
-        if (msg.sender != l.seller && block.timestamp < l.expiresAt && control.controllerOf(agentId) == l.seller) revert NotSeller();
+        if (msg.sender != l.seller && block.timestamp < l.expiresAt) {
+            address c = control.controllerOf(agentId);
+            if (c == l.seller || c == address(0)) revert NotSeller();   // a stranger may cancel only when the controller is readable and is someone else
+        }
         delete _listings[agentId];
         emit ListingCancelled(agentId, msg.sender);
     }
@@ -130,8 +140,10 @@ contract AgentSale is IAgentSale {
         Listing memory l = _listings[agentId];
         (uint64 epochBefore, bool bound) = _preflight(agentId, l, expectedSnapshot, markets, metadataKeys, maxPrice);
         delete _listings[agentId];                                            // effects first
+        bytes32 contentBefore = _contentHash(agentId, metadataKeys);
         _pull(l.token, msg.sender, l.price);
         _handover(agentId, l, bound);
+        if (_contentHash(agentId, metadataKeys) != contentBefore) revert Stale();   // a payment token or control NFT called back and changed the URI or metadata after the snapshot check
         _complete(agentId, l, epochBefore, expectedSnapshot);
     }
 
@@ -153,8 +165,8 @@ contract AgentSale is IAgentSale {
         bytes32 actual = snapshotOf(agentId, markets, metadataKeys);
         if (actual != expectedSnapshot) revert SnapshotMismatch(expectedSnapshot, actual);
         for (uint256 i; i < markets.length; i++) { uint256 n = _open(markets[i], agentId); if (n != 0) revert OpenJobs(markets[i], n); }
-        (address nft,) = control.controlToken(agentId);
-        bound = nft != identity;
+        (address nft, uint256 tid) = control.controlToken(agentId);
+        bound = !(nft == identity && tid == agentId);   // a control token that is another token of the same registry is still a bound agent
         if (bound) {   // the ERC-8004 token must be the seller's and travel with the bound NFT: nobody else may keep authority over the agent's URI, metadata and wallet
             if (_agentTokenOwner(agentId) != l.seller) revert AgentTokenNotWithSeller();
             if (!_approved(identity, agentId, l.seller)) revert NotApproved();

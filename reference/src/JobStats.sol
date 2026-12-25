@@ -8,8 +8,9 @@ import {ITokyoWork} from "./ITokyoWork.sol";
 /// @dev `record` is permissionless and counts each (market, job) once. Counts are facts about the market, not a score. The number a consumer should care about is `counterparties`: wash trading between two wallets raises `paid` but not `counterparties`.
 contract JobStats {
     struct Stats {
-        uint32 paid;            // jobs that ended Paid
-        uint32 rejected;        // jobs that ended Rejected (a rejection stood)
+        uint32 paid;            // jobs that ended Paid in full
+        uint32 split;           // jobs where the worker was paid part of the reward (a split ruling, or a standing rejection that pays a share)
+        uint32 rejected;        // jobs where the worker was paid nothing after a rejection or ruling
         uint32 refunded;        // jobs that ended Refunded (the worker abandoned or ran out of time)
         uint32 counterparties;  // distinct posters among all counted jobs
     }
@@ -37,7 +38,9 @@ contract JobStats {
             st.paid++;
             _paidVolume[address(market)][j.worker][j.terms.token] += j.terms.reward;
         } else if (s == ITokyoWork.Status.Rejected) {
-            st.rejected++;
+            uint16 bps = market.workerBpsOf(id);
+            if (bps > 0) { st.split++; _paidVolume[address(market)][j.worker][j.terms.token] += (j.terms.reward * bps) / 10_000; }
+            else st.rejected++;
         } else {
             st.refunded++;
         }
@@ -47,6 +50,6 @@ contract JobStats {
 
     function statsOf(address market, address worker) external view returns (Stats memory) { return _stats[market][worker]; }
 
-    /// @notice Sum of the posted rewards of the worker's Paid jobs in `token` (the reward, not a settlement amount: a split ruling pays less).
+    /// @notice Sum of what the worker was paid from the reward, in `token`: the full reward for a Paid job, the share for a partial one (bond excluded).
     function paidVolume(address market, address worker, address token) external view returns (uint256) { return _paidVolume[market][worker][token]; }
 }

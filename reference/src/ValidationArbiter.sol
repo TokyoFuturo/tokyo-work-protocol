@@ -29,6 +29,11 @@ contract ValidationArbiter {
     error NotBound();
     error NoResult();      // the registry has no (matching) response yet
     error BadResponse();
+    error LapseTooLow();   // the job pays the worker too little if the validator stays silent
+
+    /// @dev A validator may update its response (soft result first, final later). A result is final only after it has stood this long; anyone may call `rule` after that.
+    uint256 public constant FINALITY_DELAY = 1 hours;
+    uint16 public constant MIN_LAPSE_BPS = 5000;
 
     constructor(ITokyoWork market_, IValidationRegistry registry_) { market = market_; registry = registry_; }
 
@@ -38,6 +43,7 @@ contract ValidationArbiter {
         if (j.terms.arbiter != address(this)) revert NotMine();
         if (j.status != ITokyoWork.Status.Open) revert BadStatus();   // terms must be visible before a worker commits a bond
         if (validatorOf[id] != address(0)) revert AlreadyBound();
+        if (j.terms.rulingLapseBps < MIN_LAPSE_BPS) revert LapseTooLow();   // a poster must not bind a validator and keep the work if it goes silent
         if (validator == address(0)) revert NotBound();
         validatorOf[id] = validator;
         emit Bound(id, validator);
@@ -50,7 +56,7 @@ contract ValidationArbiter {
         if (j.status != ITokyoWork.Status.Disputed) revert BadStatus();
         bytes32 requestHash = market.receiptOf(id);
         (address v, uint256 agentId, uint8 response, , , uint256 last) = registry.getValidationStatus(requestHash);
-        if (last == 0 || v != validator || agentId != j.agentId || j.agentId == 0) revert NoResult();
+        if (last == 0 || v != validator || agentId != j.agentId || j.agentId == 0 || block.timestamp < last + FINALITY_DELAY) revert NoResult();
         if (response > 100) revert BadResponse();
         market.resolve(id, uint16(response) * 100);
         emit Ruled(id, validator, response);

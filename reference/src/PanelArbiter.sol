@@ -21,11 +21,19 @@ contract PanelArbiter is ITokyoWorkPanel {
         for (uint256 i; i < members.length; i++) { require(!isMember[members[i]] && members[i] != address(0), "members"); isMember[members[i]] = true; }
     }
 
+    /// @dev Optional convention shared with the market: a worker that is a team contract exposes `isMember(address)`. Gas-capped, never reverts.
+    function _isMemberOf(address group, address who) internal view returns (bool yes) {
+        if (group.code.length == 0) return false;
+        (bool ok, bytes memory r) = group.staticcall{gas: 30_000}(abi.encodeWithSelector(0xa230c524, who));
+        return ok && r.length == 32 && abi.decode(r, (uint256)) == 1;
+    }
+
     function vote(bytes32 id, bool workerWins) external {
         if (!isMember[msg.sender]) revert NotMember();
         ITokyoWork.Job memory j = market.getJob(id);
         if (j.terms.arbiter != address(this) || msg.sender == j.poster || msg.sender == j.worker) revert NotMyDispute();
         if (j.status != ITokyoWork.Status.Disputed) revert Closed();
+        if (_isMemberOf(j.worker, msg.sender)) revert NotMyDispute();   // a member of a team worker may not rule on their own team
         if (voted[id][msg.sender]) revert AlreadyVoted();
         voted[id][msg.sender] = true;
         emit PanelVote(id, msg.sender, workerWins);

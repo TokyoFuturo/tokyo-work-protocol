@@ -8,6 +8,7 @@ import {ITokyoWork} from "./ITokyoWork.sol";
 /// @dev The 8183 `jobId` is the job's INDEX in the market's append-only list (`idAt(jobId)`), because 8183 ids are `uint256` and TWP ids are `bytes32`. Fields that TWP does not have are reported as zero, and fields that mean something different are listed here:
 ///      client = poster; provider = worker, or the reserved worker while Open; evaluator = poster (the poster approves or rejects; an arbiter rules only on disputes); budget = reward; expiredAt = the job's deadline; description = the lower-case hex of `contentHash` (the text itself is off chain); hook = zero.
 ///      Status mapping: Open -> Open; Active -> Funded (escrow is funded from the start, a worker has accepted); Delivered, RejectPending, Disputed -> Submitted (not yet decided); Paid -> Completed; Rejected, Cancelled -> Rejected; Refunded -> Expired.
+///      ERC-8183 has no partial payment, so a job where the worker was paid only part of the reward (status Rejected in TWP, `workerBpsOf` above zero) is reported as Rejected here; `JobStats` counts it as partial.
 ///      The write path of ERC-8183 is NOT adapted: TWP has a worker accept step with an optional bond, and a poster cannot accept its own job, so a faithful shim would lose bonds, disputes and reputation. See NOT-DONE.md.
 contract Erc8183ReadAdapter {
     enum JobStatus { Open, Funded, Submitted, Completed, Rejected, Expired }

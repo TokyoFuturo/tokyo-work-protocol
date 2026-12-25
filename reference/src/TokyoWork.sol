@@ -49,6 +49,9 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     address public immutable override agentControl;      // optional Agent Handover registry, or address(0)
 
     mapping(bytes32 => Job) private _jobs;
+    mapping(bytes32 => uint16) private _workerBps;
+    uint16 public constant MIN_LAPSE_BPS = 5000;         // with an arbiter, the worker gets at least half if the arbiter never rules
+    uint256 public constant MIN_REWARD = 1000;           // base units; a floor against dust jobs, not a measure of value (token decimals differ)
     bytes32[] private _ids;
     mapping(address => uint256) private _nonce;
     mapping(address => uint256) private _owed;
@@ -71,11 +74,12 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     }
 
     function _post(address poster, Terms memory t) internal returns (bytes32 id) {
-        if (t.token.code.length == 0 || t.reward == 0 || t.reward > type(uint128).max || t.bond > t.reward) revert BadTerms();
+        if (t.token.code.length == 0 || t.reward < MIN_REWARD || t.reward > type(uint128).max || t.bond > t.reward) revert BadTerms();
         if (t.deadline < block.timestamp + MIN_DURATION || t.deadline > block.timestamp + MAX_DURATION) revert BadTerms();
         if (!_win(t.reviewWindow) || !_win(t.escalateWindow) || !_win(t.rulingWindow)) revert BadTerms();
         if (t.rejectBps > 10_000 || t.rulingLapseBps > 10_000 || t.forfeitToPosterBps > 10_000) revert BadTerms();
         if (t.arbiter == poster || t.reservedFor == poster || t.admitter == poster) revert BadTerms();
+        if (t.arbiter != address(0) && t.rulingLapseBps < MIN_LAPSE_BPS) revert BadTerms();   // a silent arbiter must never let the poster keep the work for free
         if (t.arbiter != address(0) && t.reservedFor == t.arbiter) revert BadTerms();
         if (t.reservedFor != address(0) && (t.reservedUntil <= block.timestamp || t.reservedUntil > t.deadline)) revert BadTerms();
         id = keccak256(abi.encode(block.chainid, address(this), poster, _nonce[poster]++));
@@ -113,6 +117,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (j.status == Status.None) revert BadStatus();
         address a = (kind == 1 || kind == 3) ? j.poster : kind == 2 ? j.worker : kind == 4 ? j.terms.arbiter : address(0);
         if (a == address(0) || msg.sender != a) revert BadKind();
+        if ((kind == 2 && j.deliverable == 0) || (kind == 3 && j.rejectReason == 0) || (kind == 4 && uint8(j.status) < uint8(Status.Disputed))) revert BadStatus();   // point only at a commitment that exists
         emit JobAnnotated(id, msg.sender, kind, uri);
     }
 
@@ -156,16 +161,21 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
 
     /// @dev EOA signature (low-s only, so a signature cannot be re-encoded) or ERC-1271 contract. Never reverts.
     function _validSignature(address signer, bytes32 digest, bytes calldata sig) internal view returns (bool) {
-        if (signer.code.length == 0) {
-            if (sig.length != 65) return false;
-            bytes32 r = bytes32(sig[0:32]); bytes32 s = bytes32(sig[32:64]); uint8 v = uint8(sig[64]);
-            if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) return false;
-            if (v != 27 && v != 28) return false;
-            address rec = ecrecover(digest, v, r, s);
-            return rec != address(0) && rec == signer;
-        }
+        bytes memory code = signer.code;
+        if (code.length == 0) return _ecdsaOk(signer, digest, sig);
+        // an EIP-7702 delegated account (code is 0xef0100 plus an address) may still sign with its own key; otherwise it is asked as an ERC-1271 contract
+        if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00 && _ecdsaOk(signer, digest, sig)) return true;
         (bool ok, bytes memory r) = signer.staticcall{gas: 100_000}(abi.encodeWithSelector(0x1626ba7e, digest, sig));
         return ok && r.length >= 32 && bytes4(bytes32(r)) == bytes4(0x1626ba7e);
+    }
+
+    function _ecdsaOk(address signer, bytes32 digest, bytes calldata sig) private pure returns (bool) {
+        if (sig.length != 65) return false;
+        bytes32 r = bytes32(sig[0:32]); bytes32 s = bytes32(sig[32:64]); uint8 v = uint8(sig[64]);
+        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) return false;   // low-s only
+        if (v != 27 && v != 28) return false;
+        address rec = ecrecover(digest, v, r, s);
+        return rec != address(0) && rec == signer;
     }
 
     /// @dev Optional convention: an arbiter that is a group (like PanelArbiter) exposes `isMember(address)`. A member may not take a job the group would rule on. Gas-capped, never reverts.
@@ -272,8 +282,13 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (to == address(0)) revert BadTerms();
         _credit[token][msg.sender] = 0;
         _owed[token] -= amount;
+        uint256 b0 = _balSafe(token);
         (bool ok, bytes memory r) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));   // caller pays any gas the token needs
-        if (!ok || (r.length != 0 && (r.length != 32 || abi.decode(r, (uint256)) != 1))) revert BadToken();
+        if (!ok) revert BadToken();
+        if (r.length != 0 && (r.length != 32 || abi.decode(r, (uint256)) != 1)) {   // an odd return value is judged by what the balance did, as in `_send`, so a credit can never be locked by a token's return format
+            uint256 b1 = _balSafe(token);
+            if (b0 == type(uint256).max || b1 == type(uint256).max || b0 < b1 || b0 - b1 != amount) revert BadToken();
+        }
         emit Withdrawn(token, msg.sender, to, amount);
     }
 
@@ -326,6 +341,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     /// @dev Worker gets `bps` of the reward plus the bond back; poster gets the rest of the reward.
     function _payWorker(bytes32 id, Job storage j, Outcome o, uint16 bps) internal {
         uint256 share = (j.terms.reward * bps) / 10_000;
+        _workerBps[id] = bps;
         _finish(id, j, share == j.terms.reward ? Status.Paid : Status.Rejected, o, share + j.terms.bond, j.terms.reward - share, 0);
     }
 
@@ -389,14 +405,20 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         return abi.decode(r, (uint256));
     }
 
+    /// @dev True only if a gas-capped staticcall succeeds and returns exactly one 32-byte word equal to `want`. A short, long, dirty or reverting reply is simply false, and never reverts this call.
+    function _isWord(address target, uint256 gas_, bytes memory data, uint256 want) private view returns (bool) {
+        (bool ok, bytes memory r) = target.staticcall{gas: gas_}(data);
+        return ok && r.length == 32 && abi.decode(r, (uint256)) == want;
+    }
+
     function _ownsAgent(uint256 agentId, address who) internal view returns (bool) {
         if (identityRegistry != address(0)) {
-            try IERC8004Identity(identityRegistry).ownerOf(agentId) returns (address o) { if (o == who) return true; } catch {}
-            try IERC8004Identity(identityRegistry).getAgentWallet(agentId) returns (address w) { if (w == who) return true; } catch {}
+            if (_isWord(identityRegistry, 150_000, abi.encodeWithSelector(0x6352211e, agentId), uint256(uint160(who)))) return true;                 // ownerOf
+            if (_isWord(identityRegistry, 50_000, abi.encodeWithSignature("getAgentWallet(uint256)", agentId), uint256(uint160(who)))) return true;
         }
         if (agentControl != address(0)) {   // the NFT that controls the agent, or an operator it named for this, may work as the agent
-            try IAgentControlLite(agentControl).controllerOf(agentId) returns (address c) { if (c == who && c != address(0)) return true; } catch {}
-            try IAgentControlLite(agentControl).isOperator{gas: 100_000}(agentId, who, ACCEPT_SCOPE) returns (bool yes) { if (yes) return true; } catch {}
+            if (_isWord(agentControl, 150_000, abi.encodeWithSignature("controllerOf(uint256)", agentId), uint256(uint160(who)))) return true;
+            if (_isWord(agentControl, 100_000, abi.encodeWithSignature("isOperator(uint256,address,bytes32)", agentId, who, ACCEPT_SCOPE), 1)) return true;
         }
         return false;
     }
@@ -437,6 +459,8 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         for (uint256 i; i < ids.length; i++) out[i] = _jobs[ids[i]];
     }
 
+    function workerBpsOf(bytes32 id) external view returns (uint16) { return _workerBps[id]; }
+
     function receiptOf(bytes32 id) external view returns (bytes32) {
         Job storage j = _jobs[id];
         if (j.deliveredAt == 0) return bytes32(0);
@@ -453,8 +477,8 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         return (0, bytes4(0));
     }
 
-    function supportsInterface(bytes4 i) external pure returns (bool) {
+    function supportsInterface(bytes4 i) external view returns (bool) {
         return i == 0x01ffc9a7 || i == type(ITokyoWork).interfaceId || i == type(ITokyoWorkAwards).interfaceId
-            || i == type(ITokyoWorkSubJobs).interfaceId || i == type(ITokyoWorkReputation).interfaceId || i == type(ITokyoWorkAdmission).interfaceId || i == type(ITokyoWorkAgentJobs).interfaceId || i == type(ITokyoWorkBatch).interfaceId;
+            || i == type(ITokyoWorkSubJobs).interfaceId || (i == type(ITokyoWorkReputation).interfaceId && reputationRegistry != address(0)) || i == type(ITokyoWorkAdmission).interfaceId || i == type(ITokyoWorkAgentJobs).interfaceId || i == type(ITokyoWorkBatch).interfaceId;
     }
 }

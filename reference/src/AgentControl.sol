@@ -112,7 +112,11 @@ contract AgentControl is IAgentControl {
         emit OperatorRevoked(agentId, operator, scope);
     }
 
+    function supportsInterface(bytes4 i) external pure returns (bool) { return i == 0x01ffc9a7 || i == type(IAgentControl).interfaceId; }
+
     function isOperator(uint256 agentId, address operator, bytes32 scope) external view returns (bool) {
+        (bool readable,) = _controller(agentId);
+        if (!readable) return false;                                      // an unsupported binding or an unreadable or burned control token has no operators
         uint64 e = epochOf(agentId);
         Grant memory g = _grants[agentId][operator][scope];
         if (g.epoch == e && block.timestamp < g.expiresAt) return true;
