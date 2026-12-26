@@ -14,10 +14,12 @@ import {MockNFT, MockIdentity, MockBinding, GasHogBinding, OtherRevertBinding, D
 import {HandoverBase} from "./AgentHandover.t.sol";
 
 contract MockValidation {
-    struct V { address validator; uint256 agentId; uint8 response; uint256 last; }
+    struct V { address validator; uint256 agentId; uint8 response; uint256 last; bytes32 rh; }
     mapping(bytes32 => V) public v;
-    function set(bytes32 h, address validator, uint256 agentId, uint8 response) external { v[h] = V(validator, agentId, response, block.timestamp); }
-    function getValidationStatus(bytes32 h) external view returns (address, uint256, uint8, bytes32, string memory, uint256) { V memory x = v[h]; return (x.validator, x.agentId, x.response, bytes32(0), "", x.last); }
+    function set(bytes32 h, address validator, uint256 agentId, uint8 response) external { v[h] = V(validator, agentId, response, block.timestamp, keccak256(abi.encode(response))); }
+    /// a request made but not yet answered, as the ERC-8004 reference registry stores it: response 0, lastUpdate = request time, no response hash
+    function setPending(bytes32 h, address validator, uint256 agentId) external { v[h] = V(validator, agentId, 0, block.timestamp, bytes32(0)); }
+    function getValidationStatus(bytes32 h) external view returns (address, uint256, uint8, bytes32, string memory, uint256) { V memory x = v[h]; return (x.validator, x.agentId, x.response, x.rh, "", x.last); }
 }
 
 /// @dev Tests for the 24 Dec v0.2 changes: interop-review fixes, the new extensions and the reference contracts.

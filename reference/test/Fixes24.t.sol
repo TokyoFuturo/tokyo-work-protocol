@@ -176,6 +176,19 @@ contract Fixes24Test is Test {
         assertEq(mk.feeBps(), 0); assertEq(mk.feeRecipient(), address(0)); assertEq(mk.sink(), address(0x51));
     }
 
+    // C9, now checked against the ERC-8004 reference registry's behaviour: a pending request reads as response 0 with a non-zero lastUpdate and no response hash
+    function test_C9_a_pending_validation_request_is_never_a_ruling() public {
+        MockValidationLike mv = new MockValidationLike(); ValidationArbiter va = new ValidationArbiter(m, IValidationRegistry(address(mv)));
+        reg.setOwner(5, worker);
+        bytes32 jid = _post(address(tok), R, 0, address(va), 5_000);
+        vm.prank(poster); va.bind(jid, address(0xA11D));
+        vm.prank(worker); m.accept(jid, 5); vm.prank(worker); m.deliver(jid, bytes32(uint256(1)));
+        vm.prank(poster); m.reject(jid, bytes32(uint256(2))); vm.prank(worker); m.dispute(jid);
+        mv.setPending(m.receiptOf(jid), address(0xA11D), 5);
+        vm.warp(block.timestamp + 2 hours);
+        vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(jid);
+    }
+
     // C17: an EIP-7702 delegated account can still sign admission vouchers with its own key
     function test_C17_a_delegated_eoa_admitter_can_sign_with_its_own_key() public {
         uint256 pk = 0xBEEF; address adm = vm.addr(pk);
@@ -187,6 +200,13 @@ contract Fixes24Test is Test {
         vm.prank(worker); m.acceptWithAdmission(id, 0, dl, abi.encodePacked(r, s, v));
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Active));
     }
+}
+
+contract MockValidationLike {
+    struct V { address validator; uint256 agentId; uint8 response; uint256 last; bytes32 rh; }
+    mapping(bytes32 => V) public v;
+    function setPending(bytes32 h, address validator, uint256 agentId) external { v[h] = V(validator, agentId, 0, block.timestamp, bytes32(0)); }
+    function getValidationStatus(bytes32 h) external view returns (address, uint256, uint8, bytes32, string memory, uint256) { V memory x = v[h]; return (x.validator, x.agentId, x.response, x.rh, "", x.last); }
 }
 
 contract NoControl {

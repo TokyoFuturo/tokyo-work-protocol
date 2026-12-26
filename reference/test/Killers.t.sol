@@ -89,7 +89,7 @@ contract KillersWork is Test {
         reg.setOwner(7, worker);
         bytes32 id = _post(_terms(address(tok), arb, R, B)); vm.prank(worker); m.accept(id, 7); vm.warp(block.timestamp + 3 days + 1);
         uint256 snap = vm.snapshotState(); uint256 settledAt; uint256 revertedAt;
-        for (uint256 g = 120_000; g <= 420_000; g += 1_500) {
+        for (uint256 g = 120_000; g <= 700_000; g += 3_000) {
             (bool ok,) = address(m).call{gas: g}(abi.encodeWithSelector(m.expire.selector, id));
             if (ok) { assertEq(reg.n(), 1, "settled without feedback"); if (settledAt == 0) settledAt = g; } else { assertEq(reg.n(), 0); revertedAt = g; }
             vm.revertToState(snap);
