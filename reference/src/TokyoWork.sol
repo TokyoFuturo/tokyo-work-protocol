@@ -39,7 +39,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     uint16  public constant MIN_MARGIN_BPS = 1000;      // a worker who hires out part of a job keeps at least this share of the reward
     uint256 public constant TRANSFER_GAS = 200_000;     // gas given to a payout transfer; a token that needs more is credited instead
     bytes32 public constant ACCEPT_SCOPE = keccak256("twp.accept");   // operator scope that lets an agent's operator accept jobs as that agent
-    uint256 public constant REPUTATION_GAS = 150_000;   // gas given to the ERC-8004 write; failure never blocks settlement
+    uint256 public constant REPUTATION_GAS = 300_000;   // gas given to the ERC-8004 write; failure never blocks settlement
 
     uint16  public immutable feeBps;
     address public immutable feeRecipient;

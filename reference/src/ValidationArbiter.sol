@@ -55,8 +55,10 @@ contract ValidationArbiter {
         ITokyoWork.Job memory j = market.getJob(id);
         if (j.status != ITokyoWork.Status.Disputed) revert BadStatus();
         bytes32 requestHash = market.receiptOf(id);
-        (address v, uint256 agentId, uint8 response, , , uint256 last) = registry.getValidationStatus(requestHash);
-        if (last == 0 || v != validator || agentId != j.agentId || j.agentId == 0 || block.timestamp < last + FINALITY_DELAY) revert NoResult();
+        (address v, uint256 agentId, uint8 response, bytes32 responseHash, , uint256 last) = registry.getValidationStatus(requestHash);
+        // In the ERC-8004 reference registry a request that is still pending reads as response 0 with a non-zero lastUpdate and an empty responseHash.
+        // So a result counts only if the validator also supplied a response hash.
+        if (responseHash == bytes32(0) || last == 0 || v != validator || agentId != j.agentId || j.agentId == 0 || block.timestamp < last + FINALITY_DELAY) revert NoResult();
         if (response > 100) revert BadResponse();
         market.resolve(id, uint16(response) * 100);
         emit Ruled(id, validator, response);
