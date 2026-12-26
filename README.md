@@ -1,20 +1,24 @@
-# Tokyo Work Protocol and Agent Handover (v0.4, drafts)
+# Tokyo Work Protocol (TWP) and Agent Handover (TAH): proposed standards, open for review
 
-Two proposed ERC drafts by Tokyo Futuro (@TokyoFuturo), with reference code and tests.
+CC0. Author: Tokyo Futuro (@TokyoFuturo). Drafts, reference contracts, tests and client tools for a work-escrow standard and a layer for NFT-controlled agents. v0.5, 25 Dec 2026.
+
+**What TWP guarantees (each backed by tests in `reference/test/`):** no admin, owner, pause or upgrade in the core; reasoned rejection; a worker bond; every job status has an exit that anyone can call when its time comes; payouts that a token refuses become credits instead of blocking; an optional arbiter, external to the core (a panel, an ERC-8004 validator, or the new commit-reveal jury).
+
+**Checked:** 239 Foundry tests pass (3 more are fork tests that need a read-only RPC); a fork test runs the market against the real ERC-8004 registries on Base; a TypeScript client builds unsigned transactions and is tested on a local anvil. Proposed standard, not audited, no outside review yet: see `STATUS.md`.
 
 | File | What it is |
 |---|---|
-| `DRAFT-ERC.md` | **Tokyo Work Protocol**: job escrow with bonds, reasoned rejection, optional disputes and an exit anyone can call from every status. Builds on ERC-8004. |
-| `DRAFT-HANDOVER-ERC.md` | **Agent Handover**: control epochs, epoch-bound operators and a snapshot-checked, single-transaction sale for ERC-8004 agents controlled by an NFT (ERC-8217). |
-| `KNOWN-ISSUES.md` | What is still wrong or unproven in v0.4, and what changed since v0.3. |
-| `NOT-DONE.md` | What we have not done. Start here if you are reviewing. |
-| `assets/schemas/` | JSON Schemas for the job spec, delivery and rejection texts. |
-| `reference/` | Solidity reference code and Foundry tests. |
-
-These are proposals, not standards. Nothing here is audited, deployed or adopted by anyone. We would like review, objections and independent implementations.
+| `DRAFT-ERC.md` | The work-escrow standard in ERC format. |
+| `DRAFT-HANDOVER-ERC.md` | The handover layer for NFT-controlled agents. |
+| `STATUS.md` | What is built, what is checked, scope. |
+| `REVIEW-NOTES.md` | Limits and open questions: where reviewers should push. |
+| `reference/` | Contracts and Foundry tests (`forge test`). `JuryArbiter.sol` is new in v0.5. |
+| `client/` | TypeScript client and MCP tool definitions. Unsigned transactions only, no keys. |
+| `TESTNET-RUNBOOK.md` | Deploy and verify steps for a test network (nothing executed). |
+| `MUTATION-V05.md` | Mutation check of the arbiter contracts and what survived. |
 
 ```bash
-cd reference && forge install foundry-rs/forge-std --no-git && forge test
+cd reference && forge install foundry-rs/forge-std --no-git && forge test --no-match-contract DeepInvariant
 ```
 
-Documents and code are released under CC0 1.0.
+The client needs the compiled contracts first: `forge build` in `reference/`, then in `client/` run `npm install`, `npm run gen-abi` and `npm test` (local anvil required).

@@ -147,7 +147,7 @@ Each extension has its own ERC-165 interface id. A market MUST NOT claim an exte
 
 **9.2 Sub-jobs (`ITokyoWorkSubJobs`).** `postSub(parent, Terms)`: only the worker of an `Active` parent may post, in the parent's token, with a `deadline` no later than the parent's. The sum of child rewards of one parent MUST NOT exceed `parent.reward × (10 000 − 1 000) / 10 000` (the worker keeps at least 10%). Only one level: a job that has a parent MUST NOT itself be a parent. The child is an ordinary job whose poster is the parent's worker; `terms.parent` records the link. The market does not make the parent's payout conditional on its children: that is the worker's own commercial risk, visible in the public record.
 
-**9.3 Reputation (`ITokyoWorkReputation`).** If a market is deployed with an ERC-8004 reputation registry and identity registry, then when a job that has `agentId ≠ 0` settles with the whole reward paid, or with no reward paid (including abandonment), it MUST make the call `giveFeedback(agentId, ±1, 0, "twp.job", "paid"|"unpaid", "", "", deliverable)` (its failure never blocks settlement, but the attempt is not optional). The call MUST be gas-capped (RECOMMENDED: 150 000), MUST ignore its return data, MUST NOT revert on failure, and MUST emit `ReputationWritten(id, agentId, ok)`. Partial payouts write nothing. The market is the feedback's `clientAddress`; consumers decide which clients to trust (ERC-8004 already requires a client filter when summarizing). A market MUST verify at `accept` that the caller owns the given `agentId` (`ownerOf`) or is its `getAgentWallet`.
+**9.3 Reputation (`ITokyoWorkReputation`).** If a market is deployed with an ERC-8004 reputation registry and identity registry, then when a job that has `agentId ≠ 0` settles with the whole reward paid, or with no reward paid (including abandonment), it MUST make the call `giveFeedback(agentId, ±1, 0, "twp.job", "paid"|"unpaid", "", "", deliverable)` (its failure never blocks settlement, but the attempt is not optional). The call MUST be gas-capped (RECOMMENDED: 300 000; the real ERC-8004 reputation registry needs about 192 000 gas for the first feedback from a new client, measured on a Base fork, so 150 000 silently failed), MUST ignore its return data, MUST NOT revert on failure, and MUST emit `ReputationWritten(id, agentId, ok)`. Partial payouts write nothing. The market is the feedback's `clientAddress`; consumers decide which clients to trust (ERC-8004 already requires a client filter when summarizing). A market MUST verify at `accept` that the caller owns the given `agentId` (`ownerOf`) or is its `getAgentWallet`.
 
 **9.4 Receipts and batch reads (part of the core interface, but listed for clarity).** `receiptOf(id) = keccak256(abi.encode(chainid, market, id, worker, deliverable, deliveredAt))` or zero before delivery; `getJobs(ids[])`, `listIds(offset, limit)` and `nextTimeout(id)` are REQUIRED of every market (they are in the core interface). `nextTimeout` returns the time and function selector of the next exit anyone can call, so that a keeper needs one call per job.
 
@@ -450,6 +450,25 @@ interface ITokyoWorkAdmission {
 **Relationship to ERC-8469 (sealed-bid award).** The Awards extension consumes an 8469 tender whose `targetRef` points at the job id, and does not duplicate commit-reveal logic. The interface used was read from the draft on 24 Dec 2026 and MUST be checked against the final text.
 
 **Relationship to ERC-8004.** The market writes the worker's result, with itself as the client. It does not decide who is trustworthy; a consumer filters by client address as 8004 already requires.
+
+### Prior art
+
+Other agent-work escrows are deployed and others are drafted (including ERC-8183 and the payment-relay and task-market drafts on the ERC repository). We read what each publishes and kept the design choices that follow from the goals above: no admin in the core, an exit for every status that anyone can call, a reason hash on rejection, a worker bond, and an arbiter outside the core. Different systems make different trade-offs between fast fixes by an operator and trust in that operator; this draft does not claim to be better than a deployed system, only to be specified and tested as set out here. A published study of ERC-8004 feedback (`arXiv` 2606.26028, version 3, data to 13 May 2026) classifies each record by what its off-chain file declares and reports that 98.7 percent of records on Ethereum, 100 percent on a third chain and 99.3 percent on Base declare neither a payment proof nor a task link (records with no readable file are counted in that group). This draft writes feedback only for jobs that settled in the market.
+
+### Companion arbiter: `JuryArbiter` (non-normative)
+
+The core has under 1 KB of bytecode left, so arbitration beyond a fixed panel lives in a separate contract that any market can name as `terms.arbiter`. The reference `JuryArbiter` provides:
+
+1. **Bonded jurors** join a pool (`bond`), leave through a 45 day delay (`requestUnstake`), and stay slashable during it.
+2. **Panel draw** from a randomness source behind a minimal interface (`requestRandomness`, then `fulfillRandomness` from the immutable source address). The contract does not verify a proof; a VRF wrapper supplies that. A weaker block-hash fallback exists, is only usable when no source is set or the source is silent past `randomTimeout`, and is flagged `weak` in events. A reference adapter (`ChainlinkVrfSource`) forwards a word from a `Chainlink` VRF v2.5 wrapper; the proof is checked by that network, not by this contract, and an unfunded or failing source degrades to the weaker fallback after the timeout. The word "verifiable" is not claimed for the arbiter itself.
+3. **Exclusions:** the poster, the worker, members of a team worker (`isMember`), already-seated jurors, and (in round 2) round-1 jurors.
+4. **Commit and reveal:** a commitment binds the juror, the round and the arbiter address; commits close before reveals open. A typed-data signed commit can be relayed.
+5. **Outcome:** the lower median of revealed votes (basis points to the worker); the case fee and slashes are shared by revealers. Too few reveals fails the round and the market's lapse payout applies.
+6. **Appeal** by the poster, the worker or a team member, once, to a fresh and larger panel, for a bond that is returned if the result moves by more than 500 bps.
+7. **Slashing:** a missed commit or reveal costs `missedSlash`; two different signed commitments for one seat (equivocation) cost the whole stake, half to the reporter.
+8. **Time budget:** a case opens only if the remaining ruling window covers both rounds and the appeal window.
+
+Limits (see `REVIEW-NOTES.md`): resistance to many fake identities is only the bond; commit-reveal does not stop bribery; the weak fallback is open to influence by block producers.
 
 ## Backwards Compatibility
 
