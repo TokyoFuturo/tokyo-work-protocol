@@ -1,4 +1,4 @@
-# Review notes: limits and open questions (v0.5, 25 Dec 2026)
+# Review notes: limits and open questions (v0.6, 26 Dec 2026)
 
 A map for reviewers. Each item says what is true, how we know, and where to push. Start with the first section.
 

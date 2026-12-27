@@ -1,10 +1,10 @@
-9181bb926ae999703bf4c11ed6552e8188430d3b256920911e21666ec39b993e  ./DRAFT-ERC.md
+caabbd31862f7fd99cda26b9507dce79a17880cf4aae08e1928cf926de3a2809  ./DRAFT-ERC.md
 b34e214c4a2979cbac23f555becf2b0814611e0a2f3bad3f51a99bce5fcec68d  ./DRAFT-HANDOVER-ERC.md
 a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499  ./LICENSE
 8f3c0e1ff1fc495bb5467dfa650d8758876ad12c6ae1d12c507bc3b50fdafc00  ./MUTATION-V05.md
-7d3473dea2cc6b520c81641eef755629c57d018442f3bfbc0de9783ed3a726c1  ./README.md
-a3af1c00cb1fce5557b37e80d8e3d368bc8abbbc4983a2cdc5cf9434eb33c52d  ./REVIEW-NOTES.md
-fec54b143e0916b3d55ca24b361e679b2607eae747956c9833c67b0cfde4c494  ./STATUS.md
+72b80c8d5bc238ac8f90132c343b09a32fdc0d2b676380e76b7e90cdfcf1459c  ./README.md
+eb51294586338086b87a1b74ff9535b02c1b3ec368ad2a0891ea9f23144b75c2  ./REVIEW-NOTES.md
+8c891a1b879b30efe1f5df73e86bb25fcb2ef5e04387ad62ea7eee7a5bf6b730  ./STATUS.md
 767d126851d900ebf286295823b8714091e85ccd81081494ad6e5bba1e73550f  ./TESTNET-RUNBOOK.md
 fe7ed63805c15aceb02b7aae1a20b2551a2d7bced7d8b82b8e85b5769eba91ed  ./assets/schemas/delivery.schema.json
 caa41cb795afd979b2c809267b6dad194aeb575be19e443be83c1e4a43f2a119  ./assets/schemas/job-spec.schema.json
@@ -30,7 +30,7 @@ fe324c20bd30283043b2940c65cc99a66f95384a4a174f3c4e62644eb4ae0e47  ./client/test/
 f05af793ed401a96f93376971cc0d70a86be07603e0f9d54e382eee7f42f5e5e  ./reference/src/JuryArbiter.sol
 37bafd4ecaefdc81878e400c9985a4c3c32f7107032c6493c4fe239e94dd35b2  ./reference/src/PanelArbiter.sol
 67e735d42b7c37cb156fa7f6ced7784ad2f7f09aab50174b4a8d1a23e26061d8  ./reference/src/SplitWorker.sol
-e024ad73eeb1001c006d9b4e0e426683f7d5ea98cd6e4b26de80485cb48de1dd  ./reference/src/TokyoWork.sol
+636fcef3410ad1a33d3ef23e65de33496dd131574e361cf1dda8bc9fb1eabd6d  ./reference/src/TokyoWork.sol
 36f17e85989bb523e4312a12372c0935041831d532d0eda346d60ef33cfeb466  ./reference/src/ValidationArbiter.sol
 a84aba7d9d161298befb7c26cbda105be9e9e392a3e66646b12b947d89b682a6  ./reference/test/Admission.t.sol
 c29fe4fa29e5a84261ebd818dcb1297ccc0e58aa08449fdc33359aa84c8a9429  ./reference/test/AgentHandover.t.sol
@@ -41,6 +41,7 @@ a58746a7f3f0fe233c89f3e74d37cdc3a8f58d29aec8529451de2fc00071fc74  ./reference/te
 305e9172139df47abf71ac3ca86f7f829e47c65d1892cefcc4da706bf7aafafc  ./reference/test/Erc8183ReadAdapter.t.sol
 099df2b66bdd40e7f34b55a30807f3ccc80fb4b317a52b900c7a1e4e802c6332  ./reference/test/Fixes.t.sol
 c7f72af27b0b098bafe933bc22bc0b8fe203d2cd229ea9f680a101fb1d5f3deb  ./reference/test/Fixes24.t.sol
+e4d84764cb1883e55c6ceb1913af113e8d4f6cb662e8bf2fe48b0d51af64d9ce  ./reference/test/Fixes26.t.sol
 fecab68341dd02a1c71bf04233357db78075b0a6e2922daa4fd33df7614b8b50  ./reference/test/ForkChainlinkWrapper.t.sol
 ea17d8adb794b80ab987ab5c8e3bd82872eab3435dcd9f51e9f244bd1e3b7a77  ./reference/test/ForkErc8004.t.sol
 63842cf6f7e39a061bf447fda88d6cf88b0b067a3c97ce81f680e48e29c5caae  ./reference/test/ForkVrfEndToEnd.t.sol

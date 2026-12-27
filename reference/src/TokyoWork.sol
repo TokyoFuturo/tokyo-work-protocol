@@ -127,6 +127,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         Job storage j = _jobs[id];
         if (msg.sender != j.poster) revert NotPoster();
         if (j.status != Status.Open) revert BadStatus();
+        _releaseSub(j, j.terms.reward);                       // a helper job that ends unfilled gives its share of the budget back
         _finish(id, j, Status.Cancelled, Outcome.Cancelled, 0, j.terms.reward, 0);
     }
 
@@ -273,6 +274,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (block.timestamp <= j.terms.deadline) revert TooEarly();
         uint256 bond = j.status == Status.Active ? j.terms.bond : 0;
         uint256 toPoster = (bond * j.terms.forfeitToPosterBps) / 10_000;
+        _releaseSub(j, j.terms.reward);                       // the whole reward goes back to the poster, so the budget is free again
         _finish(id, j, Status.Refunded, Outcome.Expired, 0, j.terms.reward + toPoster, bond - toPoster);
     }
 
@@ -315,6 +317,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (a.length != 1 || a[0].winner == address(0) || a[0].winner == j.poster || a[0].winner == j.terms.arbiter || a[0].price == 0 || a[0].price > j.terms.reward) revert BadTerms();
         uint256 surplus = j.terms.reward - a[0].price;
         j.terms.reward = a[0].price;
+        _releaseSub(j, surplus);                              // the surplus goes back to the poster below, so a helper job's budget shrinks with it
         if (j.terms.bond > a[0].price) j.terms.bond = a[0].price;
         j.terms.reservedFor = a[0].winner; j.terms.reservedUntil = j.terms.deadline;
         emit JobReserved(id, a[0].winner, j.terms.deadline, a[0].price, j.terms.bond);
@@ -336,6 +339,12 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     }
 
     function subSpent(bytes32 parent) external view returns (uint256) { return _subSpent[parent]; }
+
+    /// @dev `_subSpent[parent]` is the sum of the rewards still committed to helper jobs of `parent`. Money that returns to the poster unspent is no longer committed.
+    function _releaseSub(Job storage j, uint256 amount) private {
+        bytes32 parent = j.terms.parent;
+        if (parent != bytes32(0) && amount != 0) _subSpent[parent] -= amount;
+    }
 
     // ------------------------------------------------------------------ settlement core
     /// @dev Worker gets `bps` of the reward plus the bond back; poster gets the rest of the reward.
