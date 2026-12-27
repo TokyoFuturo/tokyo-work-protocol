@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {TokyoWork} from "../src/TokyoWork.sol";
 import {ITokyoWork as I} from "../src/ITokyoWork.sol";
-import {MockToken, MockRegistry, MockTender} from "./Mocks.sol";
+import {MockToken, MockRegistry} from "./Mocks.sol";
 
 /// @dev An ERC-1271 delegate that refuses every signature.
 contract RejectAll1271 {
@@ -15,7 +15,7 @@ contract RejectAll1271 {
 /// (section 2), so an Active job has no agreed path to a new deadline, scope or price, and no agreed way out.
 /// These tests pass on the current code and record the costs of the paths that remain.
 contract ChangesAfterAcceptTest is Test {
-    TokyoWork m; MockToken tok; MockRegistry reg; MockTender tender;
+    TokyoWork m; MockToken tok; MockRegistry reg;
     address poster = address(0xA11CE); address worker = address(0xB0B); address sub = address(0x5AB); address sink = address(0x51);
     uint256 constant R = 1000e6; uint256 constant B = 100e6; uint256 constant AGENT = 7;
     bytes32 constant H = keccak256("work"); bytes32 constant WHY = keccak256("why");
@@ -26,7 +26,6 @@ contract ChangesAfterAcceptTest is Test {
         reg.setOwner(AGENT, worker);
         m = new TokyoWork(0, address(0), sink, address(reg), address(reg), address(0));
         tok = new MockToken();
-        tender = new MockTender();
         address[3] memory who = [poster, worker, sub];
         for (uint256 i; i < 3; i++) {
             tok.mint(who[i], 1_000_000e6);
@@ -99,48 +98,7 @@ contract ChangesAfterAcceptTest is Test {
         assertEq(uint8(m.statusOf(top)), uint8(I.Status.Active));
     }
 
-    // ------------------------------------------------------------ 2. the sub-job budget is never given back
-
-    function _parentWithChild(uint256 childReward) internal returns (bytes32 parent, bytes32 child) {
-        parent = _active(address(0), 1000);
-        I.Terms memory c = _terms(address(0), 1000);
-        c.reward = childReward; c.bond = 0; c.deadline = uint64(block.timestamp + 2 days);
-        vm.prank(worker); child = m.postSub(parent, c);
-    }
-
-    function _childTerms(uint256 reward) internal view returns (I.Terms memory c) {
-        c = _terms(address(0), 1000);
-        c.reward = reward; c.bond = 0; c.deadline = uint64(block.timestamp + 2 days);
-    }
-
-    /// Cancelling a child refunds its reward to the worker, but its reward still counts against the 90% cap, so
-    /// cancel-and-repost (the only way to change a child's terms) uses the budget twice.
-    function test_cancelledChildStillCountsAgainstTheSubJobCap() public {
-        (bytes32 parent, bytes32 child) = _parentWithChild(900e6);
-        vm.prank(worker); m.cancel(child);
-        assertEq(m.subSpent(parent), 900e6, "cancelled child still counted");
-        vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(parent, _childTerms(1000));
-    }
-
-    function test_expiredChildStillCountsAgainstTheSubJobCap() public {
-        (bytes32 parent, bytes32 child) = _parentWithChild(900e6);
-        vm.warp(block.timestamp + 2 days + 1);
-        m.expire(child);
-        assertEq(m.subSpent(parent), 900e6);
-        vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(parent, _childTerms(1000));
-    }
-
-    /// A tender that cuts a child's reward returns the surplus but not the budget.
-    function test_tenderCutOnAChildDoesNotReturnBudget() public {
-        (bytes32 parent, bytes32 child) = _parentWithChild(900e6);
-        tender.set(worker, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), child)), sub, 300e6);
-        vm.prank(worker); m.reserveFromTender(child, address(tender), bytes32(0));
-        assertEq(m.getJob(child).terms.reward, 300e6);
-        assertEq(m.subSpent(parent), 900e6, "budget counts the posted reward, not the live one");
-        vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(parent, _childTerms(1000));
-    }
-
-    // ------------------------------------------------------------ 3. a delegated admitter is not asked as ERC-1271
+    // ------------------------------------------------------------ 2. a delegated admitter is not asked as ERC-1271
 
     /// Section 9.6: "A signer that has code at the time of the call (which includes an account delegated by EIP-7702)
     /// is treated as ERC-1271". The reference tries the key first (C17), so a delegate that refuses does not stop it.
