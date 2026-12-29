@@ -33,7 +33,7 @@ contract Fixes24Test is Test {
     }
     function _t(address token, uint256 reward, uint256 bond, address arbiter, uint16 lapse) internal view returns (I.Terms memory) {
         return I.Terms({token: token, reward: reward, bond: bond, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: lapse, forfeitToPosterBps: 0, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: lapse, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _post(address token, uint256 reward, uint256 bond, address arbiter, uint16 lapse) internal returns (bytes32 id) {
         vm.prank(poster); id = m.post(_t(token, reward, bond, arbiter, lapse));
@@ -126,6 +126,7 @@ contract Fixes24Test is Test {
         address[] memory mem = new address[](2); mem[0] = a; mem[1] = b;
         uint16[] memory sh = new uint16[](2); sh[0] = 5000; sh[1] = 5000;
         SplitWorker team = new SplitWorker(m, mem, sh);
+        for (uint256 q; q < mem.length; q++) { vm.prank(mem[q]); team.join(); }
         assertEq(address(team.market()), address(m));
         tok.mint(address(team), 100e6);                                  // money already in the team
         bytes32 id = _post(address(tok), R, 50e6, address(0), 0);
@@ -143,6 +144,7 @@ contract Fixes24Test is Test {
         address[] memory mem = new address[](2); mem[0] = a; mem[1] = b;
         uint16[] memory sh = new uint16[](2); sh[0] = 5000; sh[1] = 5000;
         SplitWorker team = new SplitWorker(m, mem, sh);
+        for (uint256 q; q < mem.length; q++) { vm.prank(mem[q]); team.join(); }
         address[] memory pm = new address[](3); pm[0] = a; pm[1] = v1; pm[2] = v2;
         PanelArbiter pan = new PanelArbiter(m, pm, 2);
         bytes32 id = _post(address(tok), R, 0, address(pan), 10_000);
@@ -196,7 +198,7 @@ contract Fixes24Test is Test {
         I.Terms memory t = _t(address(tok), R, 0, address(0), 0); t.admitter = adm;
         vm.prank(poster); bytes32 id = m.post(t);
         uint64 dl = uint64(block.timestamp + 1 hours);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, m.admissionDigest(id, worker, dl));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, m.admissionDigest(id, worker, 0, dl));
         vm.prank(worker); m.acceptWithAdmission(id, 0, dl, abi.encodePacked(r, s, v));
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Active));
     }

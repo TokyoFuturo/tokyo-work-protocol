@@ -21,11 +21,11 @@ contract AdmissionTest is Test {
     }
     function _t(address adm) internal view returns (I.Terms memory t) {
         t = I.Terms({token: address(tok), reward: R, bond: 50e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: address(0xA2B), admitter: adm, reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: address(0xA2B), admitter: adm, reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _post(address adm) internal returns (bytes32 id) { vm.prank(poster); id = m.post(_t(adm)); }
     function _sig(uint256 key, bytes32 id, address w, uint64 dl) internal view returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, m.admissionDigest(id, w, dl)); return abi.encodePacked(r, s, v);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, m.admissionDigest(id, w, 0, dl)); return abi.encodePacked(r, s, v);
     }
 
     function test_admitted_worker_accepts_with_signed_voucher() public {
@@ -39,11 +39,11 @@ contract AdmissionTest is Test {
     function test_voucher_digest_is_eip712_typed_data() public {
         bytes32 id = _post(admitter); uint64 dl = uint64(block.timestamp + 30 minutes);
         bytes32 domain = keccak256(abi.encode(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"), keccak256("TokyoWork"), keccak256("1"), block.chainid, address(m)));
-        bytes32 structHash = keccak256(abi.encode(keccak256("Accept(bytes32 id,address worker,uint64 deadline,uint256 reward)"), id, worker, dl, R));
-        assertEq(m.admissionDigest(id, worker, dl), keccak256(abi.encodePacked(hex"1901", domain, structHash)));
+        bytes32 structHash = keccak256(abi.encode(keccak256("Accept(bytes32 id,address worker,uint256 agentId,uint64 deadline,uint256 reward,bytes32 termsHash)"), id, worker, uint256(0), dl, R, keccak256(abi.encode(m.getJob(id).terms))));
+        assertEq(m.admissionDigest(id, worker, 0, dl), keccak256(abi.encodePacked(hex"1901", domain, structHash)));
         // a different market, worker or deadline gives a different digest
-        assertTrue(m.admissionDigest(id, other, dl) != m.admissionDigest(id, worker, dl));
-        assertTrue(m.admissionDigest(id, worker, dl + 1) != m.admissionDigest(id, worker, dl));
+        assertTrue(m.admissionDigest(id, other, 0, dl) != m.admissionDigest(id, worker, 0, dl));
+        assertTrue(m.admissionDigest(id, worker, 0, dl + 1) != m.admissionDigest(id, worker, 0, dl));
     }
     function test_plain_accept_refused_when_job_has_admitter_and_vice_versa() public {
         bytes32 id = _post(admitter);
@@ -70,7 +70,7 @@ contract AdmissionTest is Test {
         vm.prank(worker); vm.expectRevert(I.BadAdmission.selector); m.acceptWithAdmission(id, 0, dl, hex"1234");
         vm.prank(worker); vm.expectRevert(I.BadAdmission.selector); m.acceptWithAdmission(id, 0, dl, new bytes(65));
         // high-s twin of a valid signature must be refused (same signer, re-encoded)
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, m.admissionDigest(id, worker, dl));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, m.admissionDigest(id, worker, 0, dl));
         bytes32 hs = bytes32(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141 - uint256(s));
         vm.prank(worker); vm.expectRevert(I.BadAdmission.selector); m.acceptWithAdmission(id, 0, dl, abi.encodePacked(r, hs, v == 27 ? uint8(28) : uint8(27)));
     }
@@ -78,7 +78,7 @@ contract AdmissionTest is Test {
     function test_contract_admitter_via_erc1271() public {
         Mock1271 c = new Mock1271(); bytes32 id = _post(address(c)); uint64 dl = uint64(block.timestamp + 1 hours);
         vm.prank(worker); vm.expectRevert(I.BadAdmission.selector); m.acceptWithAdmission(id, 0, dl, hex"00");
-        c.approveDigest(m.admissionDigest(id, worker, dl));
+        c.approveDigest(m.admissionDigest(id, worker, 0, dl));
         vm.prank(worker); m.acceptWithAdmission(id, 0, dl, hex"00");
         assertEq(m.getJob(id).worker, worker);
     }

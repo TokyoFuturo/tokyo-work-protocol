@@ -23,7 +23,7 @@ contract BoundariesTest is Test {
     }
     function _post(uint256 bond) internal returns (bytes32 id) {
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: bond, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(poster); id = m.post(t);
     }
 

@@ -11,6 +11,7 @@ contract RejectAll1271 {
     function isValidSignature(bytes32, bytes calldata) external pure returns (bytes4) { return 0xffffffff; }
 }
 
+/// Contributed by haot3x (ted0x) as pull request #1 on v0.6; adapted for the v0.7 admissionDigest.
 /// What happens when poster and worker both want to change a job after `accept`. Terms are fixed at posting
 /// (section 2), so an Active job has no agreed path to a new deadline, scope or price, and no agreed way out.
 /// These tests pass on the current code and record the costs of the paths that remain.
@@ -35,7 +36,7 @@ contract ChangesAfterAcceptTest is Test {
 
     function _terms(address arbiter, uint16 rejectBps) internal view returns (I.Terms memory t) {
         t = I.Terms({token: address(tok), reward: R, bond: B, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: rejectBps, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("text"), parent: bytes32(0)});
+            rejectBps: rejectBps, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("text"), parent: bytes32(0)});
     }
 
     function _active(address arbiter, uint16 rejectBps) internal returns (bytes32 id) {
@@ -108,7 +109,7 @@ contract ChangesAfterAcceptTest is Test {
         I.Terms memory t = _terms(address(0), 1000); t.admitter = adm;
         vm.prank(poster); bytes32 id = m.post(t);
         uint64 dl = uint64(block.timestamp + 1 hours);
-        bytes32 d = m.admissionDigest(id, worker, dl);
+        bytes32 d = m.admissionDigest(id, worker, 0, dl);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, d);
         assertEq(RejectAll1271(adm).isValidSignature(d, abi.encodePacked(r, s, v)), bytes4(0xffffffff), "delegate refuses");
         vm.prank(worker); m.acceptWithAdmission(id, 0, dl, abi.encodePacked(r, s, v));

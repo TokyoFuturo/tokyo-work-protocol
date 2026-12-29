@@ -27,7 +27,7 @@ contract TokyoWorkTest is Test {
     }
     function _terms(address token, address arbiter) internal view returns (I.Terms memory t) {
         t = I.Terms({token: token, reward: R, bond: B, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("text"), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("text"), parent: bytes32(0)});
     }
     function _post(address arbiter) internal returns (bytes32 id) { vm.prank(poster); id = m.post(_terms(address(tok), arbiter)); }
     function _active(address arbiter) internal returns (bytes32 id) { id = _post(arbiter); vm.prank(worker); m.accept(id, 0); }

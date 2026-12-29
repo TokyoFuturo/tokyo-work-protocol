@@ -30,7 +30,7 @@ contract ForkErc8004Test is Test {
         assertEq(IIdentity(IDENTITY).ownerOf(agentId), worker);
 
         I.Terms memory t = I.Terms({token: address(tok), reward: 1_000_000, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(worker); m.accept(id, agentId);                                  // the market's ownership check reads the real registry
         vm.prank(worker); m.deliver(id, bytes32(uint256(1)));

@@ -86,7 +86,7 @@ contract DeepHandler is Test, IReenterHook {
     function _terms(uint256 reward, uint256 bond, bool withArb, uint16 seed) internal view returns (I.Terms memory t) {
         reward = bound(reward, 1, 1e9); bond = bound(bond, 0, reward);
         t = I.Terms({token: address(tok), reward: reward, bond: bond, deadline: uint64(block.timestamp + 2 days), reviewWindow: 1 hours, escalateWindow: 1 hours, rulingWindow: 1 hours,
-            rejectBps: seed % 10_001, rulingLapseBps: uint16((uint256(seed) * 7) % 10_001), forfeitToPosterBps: uint16((uint256(seed) * 13) % 10_001),
+            rejectBps: seed % 10_001, rulingLapseBps: uint16((uint256(seed) * 7) % 10_001), forfeitToPosterBps: uint16((uint256(seed) * 13) % 10_001), silenceBps: uint16(5000 + (uint256(seed) * 17) % 5001),
             arbiter: withArb ? arbiter : address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
 

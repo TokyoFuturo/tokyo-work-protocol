@@ -33,8 +33,8 @@ contract JuryHandler is Test {
 
     function newCase() external {
         if (ids.length >= 4) return;
-        I.Terms memory t = I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(block.timestamp + 12 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 4 days,
-            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+        I.Terms memory t = I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(vm.getBlockTimestamp() + 12 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 4 days,
+            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         tok.mint(poster, R); vm.prank(poster); tok.approve(address(m), type(uint256).max); vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, bytes32(uint256(1)));
         vm.prank(poster); m.reject(id, bytes32(uint256(2))); vm.prank(worker); m.dispute(id);
@@ -97,18 +97,18 @@ contract JuryHandler is Test {
         bytes32 id = _id(k); if (id == bytes32(0)) return;
         _round12(id, word, cMask, rMask, votes);
         if (doAppeal) { tok.mint(poster, 100e6); vm.prank(poster); tok.approve(address(jury), type(uint256).max); vm.prank(poster); try jury.appeal(id) { appealed_++; } catch {} _round12(id, word2, cMask2, rMask2, votes2); }
-        vm.warp(block.timestamp + 6 hours + 1);
+        vm.warp(vm.getBlockTimestamp() + 6 hours + 1);
         try jury.finalize(id) { finalized++; try jury.finalize(id) { badTwicePaid = true; } catch {} } catch {}
     }
     function _round12(bytes32 id, uint256 word, uint256 cMask, uint256 rMask, uint256 votes) internal {
         uint256 rid = rnd.next();
         try jury.startDraw(id) { try rnd.deliver(rid, word) { drawn++; _checkSeats(id); } catch {} } catch {}
-        this.commitSome(_idx(id), cMask, votes); vm.warp(block.timestamp + 2 hours + 1);
-        this.revealSome(_idx(id), rMask, votes); vm.warp(block.timestamp + 2 hours + 1);
+        this.commitSome(_idx(id), cMask, votes); vm.warp(vm.getBlockTimestamp() + 2 hours + 1);
+        this.revealSome(_idx(id), rMask, votes); vm.warp(vm.getBlockTimestamp() + 2 hours + 1);
         this.settle(_idx(id));
     }
     function _idx(bytes32 id) internal view returns (uint256) { for (uint256 i; i < ids.length; i++) if (ids[i] == id) return i; return 0; }
-    function warp(uint256 dt) external { vm.warp(block.timestamp + bound(dt, 1, 1 hours)); vm.roll(block.number + bound(dt, 1, 300)); }
+    function warp(uint256 dt) external { vm.warp(vm.getBlockTimestamp() + bound(dt, 1, 1 hours)); vm.roll(vm.getBlockNumber() + bound(dt, 1, 300)); }
     function withdrawCredit(uint256 i) external { address a = actor(i); vm.prank(a); try jury.withdrawCredit(a) {} catch {} }
 }
 

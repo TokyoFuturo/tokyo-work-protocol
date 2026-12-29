@@ -21,7 +21,7 @@ contract Handler is Test {
     function post(uint256 who, uint256 reward, uint256 bond, uint16 rej, uint16 lapse, uint16 forfeit, bool withArbiter) external {
         reward = bound(reward, 1, 1e9); bond = bound(bond, 0, reward);
         I.Terms memory t = I.Terms({token: address(tok), reward: reward, bond: bond, deadline: uint64(block.timestamp + 2 days), reviewWindow: 1 hours, escalateWindow: 1 hours, rulingWindow: 1 hours,
-            rejectBps: uint16(bound(rej, 0, 10_000)), rulingLapseBps: uint16(bound(lapse, 0, 10_000)), forfeitToPosterBps: uint16(bound(forfeit, 0, 10_000)),
+            rejectBps: uint16(bound(rej, 0, 10_000)), rulingLapseBps: uint16(bound(lapse, 0, 10_000)), forfeitToPosterBps: uint16(bound(forfeit, 0, 10_000)), silenceBps: uint16(5000 + (uint256(rej) + uint256(lapse) + uint256(forfeit)) % 5001),
             arbiter: withArbiter ? arbiter : address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(_a(who)); try m.post(t) returns (bytes32 id) { ids.push(id); } catch {}
     }

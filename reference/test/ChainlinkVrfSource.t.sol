@@ -7,6 +7,7 @@ import {JuryArbiter} from "../src/JuryArbiter.sol";
 import {ChainlinkVrfSource, IVRFV2PlusWrapper} from "../src/ChainlinkVrfSource.sol";
 import {ITokyoWork as I} from "../src/ITokyoWork.sol";
 import {MockToken} from "./Mocks.sol";
+import {CreateHelper} from "./CreateHelper.sol";
 
 /// @dev Stands in for the Chainlink v2.5 wrapper. It checks what the source sends and lets the test deliver a word the way the wrapper would.
 contract MockWrapper {
@@ -25,7 +26,7 @@ contract StubJury {
     function fulfillRandomness(uint256 requestId, uint256 word) external { if (shouldRevert) revert("jury says no"); gotId = requestId; gotWord = word; }
 }
 
-contract ChainlinkVrfSourceTest is Test {
+contract ChainlinkVrfSourceTest is CreateHelper {
     TokyoWork m; MockToken tok; MockWrapper w; ChainlinkVrfSource src; JuryArbiter jury;
     address poster = address(0xA1); address worker = address(0xB0B); address sink = address(0xDEAD);
     bytes32 id;
@@ -36,7 +37,7 @@ contract ChainlinkVrfSourceTest is Test {
         m = new TokyoWork(0, address(0), address(0x51), address(0), address(0), address(0));
         // the source names the jury and the jury names the source: deploy the source first and give it the address the jury will get
         address predictedJury = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        src = new ChainlinkVrfSource(IVRFV2PlusWrapper(address(w)), predictedJury, 1_500_000, 3);
+        src = new ChainlinkVrfSource(IVRFV2PlusWrapper(address(w)), predictedJury, 1_500_000, 3, 1 ether);
         JuryArbiter.Config memory c = JuryArbiter.Config({bondToken: address(tok), randomSource: address(src), sink: sink, minStake: 100e6, missedSlash: 20e6, caseFee: 10e6, appealBond: 50e6,
             seats1: 5, quorum1: 3, seats2: 7, quorum2: 5, commitWindow: 2 hours, revealWindow: 2 hours, appealWindow: 6 hours, randomTimeout: 1 hours, weakWindow: 1 hours});
         jury = new JuryArbiter(m, c);
@@ -45,7 +46,7 @@ contract ChainlinkVrfSourceTest is Test {
         for (uint256 i; i < 3; i++) { tok.mint(who[i], 1e12); vm.prank(who[i]); tok.approve(address(m), type(uint256).max); vm.prank(who[i]); tok.approve(address(jury), type(uint256).max); }
         for (uint256 i = 1; i <= 14; i++) { address j = vm.addr(0x1000 + i); tok.mint(j, 100e6); vm.prank(j); tok.approve(address(jury), type(uint256).max); vm.prank(j); jury.bond(100e6); }
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: 0, deadline: uint64(block.timestamp + 10 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 3 days,
-            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(poster); id = m.post(t);
         vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, bytes32(uint256(1)));
         vm.prank(poster); m.reject(id, bytes32(uint256(2))); vm.prank(worker); m.dispute(id);
@@ -107,7 +108,7 @@ contract ChainlinkVrfSourceTest is Test {
 
     function test_the_word_and_request_id_reach_the_jury_unchanged_and_a_failing_jury_does_not_break_the_wrapper_callback() public {
         StubJury stub = new StubJury();
-        ChainlinkVrfSource s2 = new ChainlinkVrfSource(IVRFV2PlusWrapper(address(w)), address(stub), 1_500_000, 3);
+        ChainlinkVrfSource s2 = new ChainlinkVrfSource(IVRFV2PlusWrapper(address(w)), address(stub), 1_500_000, 3, 1 ether);
         w.deliver(address(s2), 4242, 0xABCDEF);
         assertEq(stub.gotId(), 4242); assertEq(stub.gotWord(), 0xABCDEF);
         stub.setRevert(true);
@@ -126,10 +127,23 @@ contract ChainlinkVrfSourceTest is Test {
         vm.deal(address(src), 1 ether); jury.startDraw(id);
         uint256 g = gasleft(); w.deliver(address(src), 100, 777); uint256 used = g - gasleft();
         emit log_named_uint("callback gas, round 1 (5 seats, pool 14)", used);
-        assertLt(used, 500_000);
+        assertLt(used, uint256(src.callbackGasLimit()) * 7 / 10);   // seats now also write a per-juror seat counter, so the margin is 30% rather than 50%
     }
 
     function test_the_source_is_bound_to_one_jury_and_one_wrapper_and_has_no_owner() public view {
         assertEq(src.jury(), address(jury)); assertEq(address(src.wrapper()), address(w));
+    }
+
+    function _src(address wrapper, address jury_, uint32 gas_, uint16 conf, uint256 maxP) internal pure returns (bytes memory) { return abi.encodePacked(type(ChainlinkVrfSource).creationCode, abi.encode(wrapper, jury_, gas_, conf, maxP)); }
+    function test_config_is_checked_and_a_request_above_the_price_ceiling_is_refused() public {
+        _expectCreateRevert(_src(address(w), address(1), 1_500_000, 3, 0), ChainlinkVrfSource.BadConfig.selector);          // no price ceiling
+        _expectCreateRevert(_src(address(w), address(1), 1_500_000, 201, 1 ether), ChainlinkVrfSource.BadConfig.selector);  // too many confirmations
+        _expectCreateRevert(_src(address(w), address(1), 1_500_000, 2, 1 ether), ChainlinkVrfSource.BadConfig.selector);    // too few
+        _expectCreateRevert(_src(address(w), address(1), 999_999, 3, 1 ether), ChainlinkVrfSource.BadConfig.selector);      // callback gas too low
+        _expectCreateRevert(_src(address(w), address(0), 1_500_000, 3, 1 ether), ChainlinkVrfSource.BadConfig.selector);    // no jury
+        _expectCreateRevert(_src(address(0xAB), address(1), 1_500_000, 3, 1 ether), ChainlinkVrfSource.BadConfig.selector); // no wrapper code
+        ChainlinkVrfSource s2 = new ChainlinkVrfSource(IVRFV2PlusWrapper(address(w)), address(this), 1_500_000, 3, 0.0005 ether);
+        vm.deal(address(s2), 1 ether);
+        vm.expectRevert(abi.encodeWithSelector(ChainlinkVrfSource.PriceTooHigh.selector, 0.001 ether, 0.0005 ether)); s2.requestRandomness(1);   // the wrapper's price rose past what the deployer accepted
     }
 }

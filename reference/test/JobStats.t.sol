@@ -21,7 +21,7 @@ contract JobStatsTest is Test {
     }
     function _post(address poster) internal returns (bytes32 id) {
         I.Terms memory t = I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(poster); id = m.post(t);
     }
     function _paid(address poster, address worker) internal returns (bytes32 id) {
@@ -62,6 +62,32 @@ contract JobStatsTest is Test {
         m.expire(id);
         st.record(m, id);
         JobStats.Stats memory s = st.statsOf(address(m), w);
-        assertEq(s.refunded, 1); assertEq(s.paid, 0); assertEq(s.counterparties, 1);
+        assertEq(s.refunded, 1); assertEq(s.paid, 0); assertEq(s.counterparties, 0);
+    }
+
+    function test_silence_payment_is_counted_apart_from_approval() public {
+        bytes32 a = _paid(p1, w);                                   // poster approves
+        bytes32 b = _post(p2);
+        vm.prank(w); m.accept(b, 0);
+        vm.prank(w); m.deliver(b, keccak256("work"));
+        vm.warp(block.timestamp + 1 days);                          // poster says nothing; review window ends
+        m.claimAfterSilence(b);
+        assertEq(uint8(m.outcomeOf(a)), uint8(I.Outcome.Approved));
+        assertEq(uint8(m.outcomeOf(b)), uint8(I.Outcome.Silence));
+        st.record(m, a); st.record(m, b);
+        JobStats.Stats memory s = st.statsOf(address(m), w);
+        assertEq(s.paid, 1); assertEq(s.silence, 1); assertEq(s.counterparties, 2);
+        assertEq(st.paidVolume(address(m), w, address(tok)), 2 * R);   // the money was paid either way
+    }
+
+    function test_outcomeOf_reverts_until_the_job_has_ended_and_names_each_exit() public {
+        bytes32 id = _post(p1);
+        vm.expectRevert(I.NotSettled.selector); m.outcomeOf(id);        // Open
+        vm.prank(w); m.accept(id, 0);
+        vm.expectRevert(I.NotSettled.selector); m.outcomeOf(id);        // Active
+        vm.warp(block.timestamp + 4 days); m.expire(id);
+        assertEq(uint8(m.outcomeOf(id)), uint8(I.Outcome.Expired));
+        bytes32 c = _post(p1); vm.prank(p1); m.cancel(c);
+        assertEq(uint8(m.outcomeOf(c)), uint8(I.Outcome.Cancelled));
     }
 }

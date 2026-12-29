@@ -40,8 +40,8 @@ contract AgentControlTest is HandoverBase {
         assertEq(ctl.sync(AG), 2); assertEq(ctl.controllerOf(AG), bob); assertFalse(ctl.isStale(AG));
     }
     function test_epochAt_gives_history_of_synced_changes() public {
-        ctl.sync(AG); uint64 t1 = uint64(block.timestamp);
-        vm.warp(block.timestamp + 10 days); vm.prank(alice); idr.transferFrom(alice, bob, AG); ctl.sync(AG); uint64 t2 = uint64(block.timestamp);
+        ctl.sync(AG); uint64 t1 = uint64(vm.getBlockTimestamp());
+        vm.warp(vm.getBlockTimestamp() + 10 days); vm.prank(alice); idr.transferFrom(alice, bob, AG); ctl.sync(AG); uint64 t2 = uint64(vm.getBlockTimestamp());
         assertEq(ctl.epochAt(AG, t1 - 1), 0); assertEq(ctl.epochAt(AG, t1), 1); assertEq(ctl.epochAt(AG, t2 - 1), 1); assertEq(ctl.epochAt(AG, t2), 2);
     }
     function test_operator_grant_dies_when_nft_is_sold_even_before_sync_and_does_not_revive() public {
@@ -114,7 +114,7 @@ contract AgentSaleTest is HandoverBase {
     }
     function test_sale_refuses_while_work_is_in_flight_and_works_after_it_settles() public {
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 0, rulingLapseBps: 10_000, forfeitToPosterBps: 0, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 10_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(carol); bytes32 jid = work.post(t);
         vm.prank(alice); work.accept(jid, AG);
         assertEq(work.openJobsOf(AG), 1);
@@ -127,7 +127,7 @@ contract AgentSaleTest is HandoverBase {
     }
     function test_open_job_counter_drops_on_every_exit_path() public {
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: 10e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 0, rulingLapseBps: 10_000, forfeitToPosterBps: 0, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 10_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(carol); bytes32 jid = work.post(t); vm.prank(alice); work.accept(jid, AG); assertEq(work.openJobsOf(AG), 1);
         vm.warp(block.timestamp + 3 days + 1); work.expire(jid); assertEq(work.openJobsOf(AG), 0);   // abandoned
     }
@@ -210,6 +210,28 @@ contract AgentSaleTest is HandoverBase {
 }
 
 /// @dev Regression tests for the 24 Dec red team of the handover contracts. Each failed (or showed a hole) before the fix.
+/// @dev A seller contract that, when paid in ETH, tries to take the agent back from the buyer (the buyer had approved it earlier).
+contract StealBackSeller {
+    MockIdentity idr; address buyer; uint256 id; bool public tried;
+    constructor(MockIdentity i) { idr = i; }
+    function arm(address b, uint256 agent) external { buyer = b; id = agent; }
+    function list(AgentSale sale, uint256 agent, uint256 price) external { idr.approve(address(sale), agent); sale.list(agent, address(0), price, uint64(block.timestamp + 1 days), address(0)); }
+    receive() external payable { tried = true; idr.transferFrom(buyer, address(this), id); }
+}
+
+contract SaleFinalCheckTest is HandoverBase {
+    function test_a_payout_callback_that_takes_the_agent_back_undoes_the_whole_sale() public {
+        StealBackSeller seller = new StealBackSeller(idr); uint256 AG2 = 8;
+        idr.mint(address(seller), AG2);
+        seller.list(sale, AG2, 1 ether); seller.arm(bob, AG2);
+        vm.deal(bob, 2 ether);
+        vm.prank(bob); idr.setApprovalForAll(address(seller), true);                                // an old approval the buyer forgot
+        bytes32 snap = sale.snapshotOf(AG2, _markets(), _keys());
+        vm.prank(bob); vm.expectRevert(IAgentSale.Stale.selector); sale.buy{value: 1 ether}(AG2, snap, _markets(), _keys(), 1 ether);
+        assertEq(idr.ownerOf(AG2), address(seller)); assertEq(bob.balance, 2 ether, "the buyer's money is back");
+    }
+}
+
 contract HandoverFixesTest is HandoverBase {
     // sale F1: relisting in another token, same unit price, is caught because the snapshot covers the listing terms
     function test_relist_in_another_token_voids_the_buyers_snapshot() public {
@@ -273,17 +295,17 @@ contract HandoverFixesTest is HandoverBase {
         address alice2 = address(0xA11CE2);
         master.mint(alice, 99); bind.set(AG, 0, address(master), 99);
         vm.prank(alice); idr.transferFrom(alice, alice2, AG);                                 // authority over URI, metadata and wallet stays with alice2
-        vm.startPrank(alice); master.setApprovalForAll(address(sale), true); sale.list(AG, address(tok), PRICE, uint64(block.timestamp + 1 days), address(0)); vm.stopPrank();
-        bytes32 sn = _snap();
-        vm.prank(bob); vm.expectRevert(IAgentSale.AgentTokenNotWithSeller.selector); sale.buy(AG, sn, _markets(), _keys(), PRICE);
+        vm.startPrank(alice); master.setApprovalForAll(address(sale), true);
+        vm.expectRevert(IAgentSale.AgentTokenNotWithSeller.selector); sale.list(AG, address(tok), PRICE, uint64(block.timestamp + 1 days), address(0));   // refused at listing now: a listing that could never be bought is not allowed to exist
+        vm.stopPrank();
         assertEq(master.ownerOf(99), alice); assertEq(idr.ownerOf(AG), alice2);
     }
     function test_bound_agent_whose_agent_token_sits_with_a_third_party_is_refused() public {
         master.mint(alice, 99); bind.set(AG, 0, address(master), 99);
         vm.prank(alice); idr.transferFrom(alice, address(bind), AG);                         // registration held by the binding side
-        vm.startPrank(alice); master.setApprovalForAll(address(sale), true); sale.list(AG, address(tok), PRICE, uint64(block.timestamp + 1 days), address(0)); vm.stopPrank();
-        bytes32 sn = _snap();
-        vm.prank(bob); vm.expectRevert(IAgentSale.AgentTokenNotWithSeller.selector); sale.buy(AG, sn, _markets(), _keys(), PRICE);
+        vm.startPrank(alice); master.setApprovalForAll(address(sale), true);
+        vm.expectRevert(IAgentSale.AgentTokenNotWithSeller.selector); sale.list(AG, address(tok), PRICE, uint64(block.timestamp + 1 days), address(0));   // refused at listing now: a listing that could never be bought is not allowed to exist
+        vm.stopPrank();
     }
     // control F2a / F2b: wildcard
     function test_stale_specific_grant_does_not_shadow_a_valid_wildcard() public {

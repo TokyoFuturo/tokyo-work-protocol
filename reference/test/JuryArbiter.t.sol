@@ -7,6 +7,7 @@ import {JuryArbiter, IRandomnessSource} from "../src/JuryArbiter.sol";
 import {SplitWorker} from "../src/SplitWorker.sol";
 import {ITokyoWork as I} from "../src/ITokyoWork.sol";
 import {MockToken} from "./Mocks.sol";
+import {CreateHelper} from "./CreateHelper.sol";
 
 /// @dev Stands in for a VRF: records requests, and the test delivers a word when it wants to.
 contract MockRandom is IRandomnessSource {
@@ -16,7 +17,18 @@ contract MockRandom is IRandomnessSource {
     function deliver(uint256 requestId, uint256 word) external { arb.fulfillRandomness(requestId, word); }
 }
 
-contract JuryArbiterTest is Test {
+/// @dev A contract wallet: it signs through ERC-1271 on behalf of an owner key.
+contract Wallet1271 {
+    address public owner; constructor(address o) { owner = o; }
+    function isValidSignature(bytes32 h, bytes calldata sig) external view returns (bytes4) {
+        if (sig.length != 65) return 0xffffffff;
+        bytes32 r = bytes32(sig[0:32]); bytes32 s = bytes32(sig[32:64]); uint8 v = uint8(sig[64]);
+        return ecrecover(h, v, r, s) == owner ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
+    }
+    function bondIn(JuryArbiter j, MockToken t, uint256 a) external { t.approve(address(j), a); j.bond(a); }
+}
+
+contract JuryArbiterTest is CreateHelper {
     TokyoWork m; MockToken tok; JuryArbiter jury; MockRandom rnd;
     address poster = address(0xA1); address worker = address(0xB0B); address reporter = address(0xBEEF); address sink = address(0xDEAD);
     uint256 constant R = 100e6; uint256 constant MIN = 100e6; uint256 constant MISS = 20e6; uint256 constant FEE = 10e6; uint256 constant APPEAL = 50e6;
@@ -45,7 +57,7 @@ contract JuryArbiterTest is Test {
 
     function _terms() internal view returns (I.Terms memory) {
         return I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(block.timestamp + 10 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 3 days,
-            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _dispute(address w) internal returns (bytes32 jid) {
         vm.prank(poster); jid = m.post(_terms());
@@ -259,6 +271,7 @@ contract JuryArbiterTest is Test {
         address a = juror(1); address b = juror(2);
         address[] memory mem = new address[](2); mem[0] = a; mem[1] = b; uint16[] memory sh = new uint16[](2); sh[0] = 5000; sh[1] = 5000;
         SplitWorker team = new SplitWorker(m, mem, sh);
+        for (uint256 q; q < mem.length; q++) { vm.prank(mem[q]); team.join(); }
         _bond(poster, MIN);
         vm.prank(poster); bytes32 jid = m.post(_terms());
         vm.prank(a); team.accept(jid, 0); vm.prank(a); team.deliver(jid, bytes32(uint256(1)));
@@ -329,9 +342,9 @@ contract JuryArbiterTest is Test {
         vm.prank(poster); bytes32 jid = m.post(t);
         vm.prank(worker); m.accept(jid, 0); vm.prank(worker); m.deliver(jid, bytes32(uint256(1)));
         vm.prank(poster); m.reject(jid, bytes32(uint256(2))); vm.prank(worker); m.dispute(jid);
-        thin.openCase(jid); thin.startDraw(jid);
-        vm.prank(address(rnd)); thin.fulfillRandomness(1, 3);
-        (uint8 ph,,,,,,) = thin.roundOf(jid, 1); assertEq(ph, 0);                                    // failed, can try again
+        thin.openCase(jid);
+        vm.expectRevert(JuryArbiter.PoolTooSmall.selector); thin.startDraw(jid);                     // refused before anything is requested or paid
+        (uint8 ph,,,,,,) = thin.roundOf(jid, 1); assertEq(ph, 0);
     }
 
     // ---------------------------------------------------------------- bonds
@@ -434,4 +447,254 @@ contract JuryArbiterTest is Test {
         for (uint256 i = 1; i <= NJ; i++) { (uint128 st,,) = jury.jurors(juror(i)); sum += st + jury.credit(juror(i)); }
         assertEq(tok.balanceOf(address(jury)), sum, "no money created or lost inside the arbiter");
     }
+
+    // ---- second-pass fixes (ApeBucket report, 26 Dec)
+    function test_a_round_two_that_misses_quorum_gives_the_appeal_bond_back() public {
+        _round1(_v(10_000, 10_000, 10_000, 10_000, 10_000));
+        vm.prank(poster); jury.appeal(id);
+        jury.startDraw(id); rnd.deliver(2, 99);
+        uint16[] memory v = _v7(10_000); _commitAll7(2, v);
+        vm.warp(block.timestamp + 2 hours);
+        address[] memory s2 = _seats(2);
+        for (uint256 i; i < 4; i++) _revealVote(s2[i], 2, v[i]);                                   // quorum2 is 5, only 4 reveal
+        vm.warp(block.timestamp + 2 hours); jury.settleRound(id);
+        (,,bool done,,,,) = jury.cases(id); assertTrue(done);
+        assertEq(jury.credit(poster), APPEAL, "the appellant gets the bond back");
+    }
+
+    function test_a_juror_slashed_to_zero_while_leaving_can_still_clear_the_lock_and_bond_again() public {
+        _open(); _drawVrf(1, 777);
+        address[] memory s = _seats(1);
+        vm.prank(s[0]); jury.requestUnstake();
+        bytes32 c1 = jury.commitmentOf(id, 1, s[0], 10_000, bytes32(uint256(1))); bytes32 c2 = jury.commitmentOf(id, 1, s[0], 0, bytes32(uint256(2)));
+        vm.prank(reporter); jury.reportEquivocation(id, 1, s[0], c1, _sign(s[0], 1, c1), c2, _sign(s[0], 1, c2));
+        vm.warp(block.timestamp + 5 hours); jury.settleRound(id);                                   // the round must end before a seated juror can leave
+        vm.warp(block.timestamp + 46 days);
+        vm.prank(s[0]); jury.withdrawStake();                                                       // nothing to pay out, but the lock clears
+        _bond(s[0], MIN);                                                                           // and the juror can come back
+        (uint128 st,,) = jury.jurors(s[0]); assertEq(st, MIN);
+    }
+
+    function test_a_voided_jurors_reveal_no_longer_counts_toward_quorum() public {
+        _open(); _drawVrf(1, 777);
+        uint16[] memory v = _v(0, 10_000, 10_000, 65_535, 65_535); _commitAll(1, v);                // three commit and reveal: quorum is 3
+        vm.warp(block.timestamp + 2 hours); _revealAll(1, v, 99);
+        address[] memory s = _seats(1);
+        bytes32 c1 = jury.commitmentOf(id, 1, s[0], 0, _salt(s[0], 1)); bytes32 c2 = jury.commitmentOf(id, 1, s[0], 10_000, bytes32(uint256(9)));
+        vm.prank(reporter); jury.reportEquivocation(id, 1, s[0], c1, "", c2, _sign(s[0], 1, c2));   // one of the three signed two votes
+        vm.warp(block.timestamp + 2 hours); jury.settleRound(id);
+        (uint8 ph,,,,,,) = jury.roundOf(id, 1); assertEq(ph, 3, "only two honest reveals: no ruling from this round");
+    }
+
+    // M4: jurors who leave are removed from the pool, so many exits cannot make draws fail
+    function test_leaving_jurors_do_not_dilute_the_pool() public {
+        for (uint256 i = 100; i < 160; i++) { address a = vm.addr(0x1000 + i); _bond(a, MIN); vm.prank(a); jury.requestUnstake(); }
+        assertEq(jury.poolLength(), NJ, "only active jurors stay in the pool");
+        _open(); _drawVrf(1, 777);
+        assertEq(_seats(1).length, 5);
+    }
+    // M5: a juror who joins after the draw was requested is never seated by it
+    function test_a_juror_bonded_after_the_request_is_not_drawable() public {
+        _open(); jury.startDraw(id);
+        vm.roll(block.number + 1);
+        for (uint256 i = 200; i < 240; i++) _bond(vm.addr(0x1000 + i), MIN);
+        rnd.deliver(1, 777);
+        address[] memory s = _seats(1);
+        for (uint256 i; i < s.length; i++) assertTrue(jury.activeBlock(s[i]) < block.number, "seated juror was already bonded at the request");
+    }
+    // L3: a juror cannot report itself to collect half of its own slash
+    function test_an_equivocator_cannot_report_itself() public {
+        _open(); _drawVrf(1, 777);
+        address[] memory s = _seats(1);
+        bytes32 c1 = jury.commitmentOf(id, 1, s[0], 10_000, bytes32(uint256(1))); bytes32 c2 = jury.commitmentOf(id, 1, s[0], 0, bytes32(uint256(2)));
+        bytes memory g1 = _sign(s[0], 1, c1); bytes memory g2 = _sign(s[0], 1, c2);
+        vm.prank(s[0]); vm.expectRevert(JuryArbiter.BadProof.selector); jury.reportEquivocation(id, 1, s[0], c1, g1, c2, g2);
+    }
+    // L2: a random word that arrives too late to finish inside the ruling window is not used
+    function test_a_late_random_word_does_not_pin_a_panel() public {
+        _open(); jury.startDraw(id);
+        vm.warp(block.timestamp + 3 days - 1 hours);
+        rnd.deliver(1, 777);
+        (uint8 ph,,,,,,) = jury.roundOf(id, 1); assertEq(ph, 0, "no panel; the market lapse applies");
+    }
+
+    // J3: an equivocation from an earlier stake period cannot slash stake bonded after a full exit
+    function test_an_old_equivocation_cannot_slash_stake_bonded_after_a_full_exit() public {
+        _open(); _drawVrf(1, 777);
+        address[] memory s = _seats(1);
+        bytes32 c1 = jury.commitmentOf(id, 1, s[0], 10_000, bytes32(uint256(1))); bytes32 c2 = jury.commitmentOf(id, 1, s[0], 0, bytes32(uint256(2)));
+        bytes memory g1 = _sign(s[0], 1, c1); bytes memory g2 = _sign(s[0], 1, c2);
+        vm.prank(s[0]); jury.requestUnstake(); vm.warp(block.timestamp + 5 hours); jury.settleRound(id); vm.warp(block.timestamp + 46 days);
+        vm.prank(s[0]); jury.withdrawStake(); _bond(s[0], 10 * MIN);
+        vm.prank(reporter); vm.expectRevert(JuryArbiter.BadProof.selector); jury.reportEquivocation(id, 1, s[0], c1, g1, c2, g2);
+        (uint128 st,,) = jury.jurors(s[0]); assertEq(st, 10 * MIN);
+    }
+
+    // ---- third/fifth pass jury design fixes
+    // JF6: a case whose panel can no longer be drawn gives the case fee back to the opener
+    function test_a_case_that_can_no_longer_be_drawn_refunds_the_opener() public {
+        _open(); jury.startDraw(id);
+        vm.expectRevert(JuryArbiter.NotStuck.selector); jury.closeStuckCase(id);                    // plenty of time left
+        vm.warp(1_800_000_000 + 3 days - 1 hours);
+        jury.closeStuckCase(id);
+        assertEq(jury.credit(address(this)), FEE, "the opener gets the case fee back");
+    }
+    // A2: an appeal needs a pool big enough for a fresh larger panel
+    function test_an_appeal_is_refused_when_the_pool_cannot_seat_a_fresh_panel() public {
+        _round1(_v(10_000, 10_000, 10_000, 10_000, 10_000));
+        address[] memory s1 = _seats(1);
+        uint256 left = 14;
+        for (uint256 i = 1; i <= NJ && left >= 12; i++) { address a = juror(i); bool seated; for (uint256 k; k < s1.length; k++) if (s1[k] == a) seated = true; if (!seated) { vm.prank(a); jury.requestUnstake(); left--; } }
+        assertLt(jury.poolLength(), 12);
+        vm.prank(poster); vm.expectRevert(JuryArbiter.PoolTooSmall.selector); jury.appeal(id);
+    }
+    // A2: an appeal that can no longer be heard falls back to the round-1 outcome and returns the bond
+    function test_an_appeal_that_cannot_be_heard_falls_back_to_the_first_outcome() public {
+        _round1(_v(10_000, 10_000, 10_000, 10_000, 10_000));
+        vm.prank(poster); jury.appeal(id); jury.startDraw(id);
+        vm.warp(1_800_000_000 + 3 days - 1 hours);
+        uint256 w0 = tok.balanceOf(worker);
+        jury.closeStuckCase(id);
+        assertEq(jury.credit(poster), APPEAL, "appeal bond back");
+        assertEq(uint8(m.statusOf(id)), uint8(I.Status.Paid), "the first outcome stands");
+        assertGt(tok.balanceOf(worker), w0);
+    }
+    // B1: sybils bonded after round 1 was drawn cannot sit on the appeal panel
+    function test_sybils_bonded_after_round_one_cannot_sit_on_the_appeal_panel() public {
+        uint256 b1 = block.number;
+        _round1(_v(10_000, 10_000, 10_000, 10_000, 10_000));
+        vm.roll(b1 + 10);
+        for (uint256 i = 300; i < 340; i++) _bond(vm.addr(0x1000 + i), MIN);
+        vm.prank(poster); jury.appeal(id); jury.startDraw(id); rnd.deliver(2, 4242);
+        address[] memory s2 = _seats(2);
+        assertEq(s2.length, 7);
+        for (uint256 i; i < s2.length; i++) assertLe(jury.activeBlock(s2[i]), b1, "only jurors bonded before the case was drawn");
+    }
+    // B2: a seated juror cannot withdraw before the round settles, so the missed slash always lands
+    function test_a_seated_juror_cannot_withdraw_before_the_round_settles() public {
+        _open(); _drawVrf(1, 777);
+        address[] memory s = _seats(1);
+        vm.prank(s[0]); jury.requestUnstake();
+        vm.warp(block.timestamp + 46 days);
+        vm.prank(s[0]); vm.expectRevert(JuryArbiter.StillLocked.selector); jury.withdrawStake();
+        jury.settleRound(id);                                                                       // nobody voted: below quorum, everyone slashed
+        vm.prank(s[0]); jury.withdrawStake();
+        assertEq(tok.balanceOf(s[0]), MIN - MISS, "the slash landed before the exit");
+    }
+    // JF1: one stake cannot back more seats than it can pay for
+    function test_a_slashed_juror_cannot_vote() public {
+        _open(); _drawVrf(1, 777);
+        address[] memory s = _seats(1);
+        bytes32 c1 = jury.commitmentOf(id, 1, s[1], 10_000, bytes32(uint256(1))); bytes32 c2 = jury.commitmentOf(id, 1, s[1], 0, bytes32(uint256(2)));
+        bytes memory g1 = _sign(s[1], 1, c1); bytes memory g2 = _sign(s[1], 1, c2);
+        vm.prank(reporter); jury.reportEquivocation(id, 1, s[1], c1, g1, c2, g2);                  // stake is now zero
+        vm.prank(s[1]); vm.expectRevert(); jury.commit(id, c1);
+    }
+    // JF4: a fee-on-transfer bond token is refused instead of recorded at face value
+    function test_a_fee_on_transfer_bond_token_is_refused() public {
+        tok.setFee(1000);
+        address a = vm.addr(0x9999); tok.mint(a, 1e9); vm.prank(a); tok.approve(address(jury), type(uint256).max);
+        vm.prank(a); vm.expectRevert(JuryArbiter.TransferFailed.selector); jury.bond(MIN);
+    }
+
+    // JF5 and stale words: a failed paid draw makes the next one wait, doubling each time; a replaced request cannot deliver
+    function test_failed_paid_draws_wait_longer_each_time_and_a_replaced_word_is_ignored() public {
+        for (uint256 i = 1; i <= 10; i++) { vm.prank(juror(i)); jury.requestUnstake(); }            // four real jurors left
+        _bond(poster, MIN); _bond(worker, MIN);                                                      // two more in the pool who can never sit on this case
+        _open(); jury.startDraw(id);                                                                 // request 1
+        rnd.deliver(1, 777);                                                                         // four can sit, five are needed: the draw fails
+        (uint8 ph,,,,,,) = jury.roundOf(id, 1); assertEq(ph, 0);
+        vm.expectRevert(JuryArbiter.TooEarly.selector); jury.startDraw(id);                          // no immediate retry
+        vm.warp(block.timestamp + 5 minutes); jury.startDraw(id);                                    // request 2
+        rnd.deliver(1, 777);                                                                         // the first request was replaced: ignored
+        (ph,,,,,,) = jury.roundOf(id, 1); assertEq(ph, 1, "still waiting for request 2");
+        rnd.deliver(2, 777);                                                                         // fails again
+        vm.warp(block.timestamp + 5 minutes); vm.expectRevert(JuryArbiter.TooEarly.selector); jury.startDraw(id);   // the second wait is ten minutes
+        vm.warp(block.timestamp + 5 minutes); jury.startDraw(id);                                    // now allowed
+    }
+    // the case opener and the sink do not sit on the panel they opened
+    function test_the_opener_does_not_sit_on_its_own_case() public {
+        for (uint256 i = 1; i <= 9; i++) { vm.prank(juror(i)); jury.requestUnstake(); }              // pool of five real jurors
+        _bond(address(this), MIN);                                                                   // the opener bonds too: six in the pool, seats are five
+        _open(); _drawVrf(1, 777);
+        address[] memory s = _seats(1); assertEq(s.length, 5);
+        for (uint256 i; i < s.length; i++) assertTrue(s[i] != address(this), "the opener never judges its own case");
+    }
+    // config: every bad value is a named error
+    function _cfg() internal view returns (JuryArbiter.Config memory c) {
+        c = JuryArbiter.Config({bondToken: address(tok), randomSource: address(rnd), sink: sink, minStake: MIN, missedSlash: MISS, caseFee: FEE, appealBond: APPEAL,
+            seats1: 5, quorum1: 3, seats2: 7, quorum2: 5, commitWindow: 2 hours, revealWindow: 2 hours, appealWindow: 6 hours, randomTimeout: 1 hours, weakWindow: 1 hours});
+    }
+    function _jc(address market_, JuryArbiter.Config memory c) internal pure returns (bytes memory) { return abi.encodePacked(type(JuryArbiter).creationCode, abi.encode(market_, c)); }
+    function _bad(JuryArbiter.Config memory c) internal { _expectCreateRevert(_jc(address(m), c), JuryArbiter.BadConfig.selector); }
+    function test_bad_jury_configs_are_refused_with_a_named_error() public {
+        JuryArbiter.Config memory c;
+        c = _cfg(); c.missedSlash = 0;                       _bad(c);   // a missed reveal must cost something
+        c = _cfg(); c.missedSlash = MIN + 1;                 _bad(c);   // more than the minimum stake
+        c = _cfg(); c.minStake = 0;                          _bad(c);
+        c = _cfg(); c.minStake = uint256(type(uint128).max) + 1; _bad(c);
+        c = _cfg(); c.sink = address(0);                     _bad(c);
+        c = _cfg(); c.sink = address(m);                     _bad(c);
+        c = _cfg(); c.sink = address(tok);                   _bad(c);
+        c = _cfg(); c.bondToken = address(0xABCD);           _bad(c);   // no code
+        c = _cfg(); c.seats1 = 2;                            _bad(c);
+        c = _cfg(); c.seats2 = c.seats1;                     _bad(c);   // the appeal panel must be larger
+        c = _cfg(); c.quorum1 = 5;                           _bad(c);   // everyone is needed: one absent juror kills the round
+        c = _cfg(); c.quorum1 = 2;                           _bad(c);   // not a majority
+        c = _cfg(); c.quorum2 = 7;                           _bad(c);
+        c = _cfg(); c.seats2 = 40;                           _bad(c);
+        c = _cfg(); c.commitWindow = 1 minutes;              _bad(c);
+        c = _cfg(); c.appealWindow = 8 days;                 _bad(c);
+        c = _cfg(); c.randomTimeout = 0;                     _bad(c);   // with a source, the weak fallback must wait for it
+        c = _cfg(); c.commitWindow = 7 days; c.revealWindow = 7 days; c.randomTimeout = 7 days; _bad(c);   // the case could never fit a ruling window
+        _expectCreateRevert(_jc(address(0), _cfg()), JuryArbiter.BadConfig.selector);                       // no market
+        c = _cfg(); c.randomSource = address(0); c.randomTimeout = 0; new JuryArbiter(m, c);               // no source: a zero timeout is fine
+        c = _cfg(); new JuryArbiter(m, c);                                                                  // the good one deploys
+    }
+    // a juror that is an EIP-7702 delegated account (code 0xef0100 + address) still signs with its own key
+    function test_a_delegated_account_juror_commits_with_its_own_key() public {
+        MockRandom r2 = new MockRandom(); JuryArbiter j2 = new JuryArbiter(m, _cfgWith(address(r2))); r2.setArbiter(j2);
+        Wallet1271 impl = new Wallet1271(address(0));
+        address[5] memory js;
+        for (uint256 i; i < 5; i++) {
+            js[i] = vm.addr(0x3000 + i); tok.mint(js[i], MIN);
+            vm.prank(js[i]); tok.approve(address(j2), type(uint256).max); vm.prank(js[i]); j2.bond(MIN);
+            vm.etch(js[i], abi.encodePacked(hex"ef0100", address(impl)));                                   // delegate after bonding
+        }
+        tok.approve(address(j2), type(uint256).max);
+        I.Terms memory t = _terms(); t.arbiter = address(j2);
+        vm.prank(poster); bytes32 jid = m.post(t);
+        vm.prank(worker); m.accept(jid, 0); vm.prank(worker); m.deliver(jid, bytes32(uint256(1)));
+        vm.prank(poster); m.reject(jid, bytes32(uint256(2))); vm.prank(worker); m.dispute(jid);
+        j2.openCase(jid); j2.startDraw(jid); r2.deliver(1, 5);
+        (,,,,,, address[] memory seats) = j2.roundOf(jid, 1); assertEq(seats.length, 5);
+        address a = seats[0]; uint256 key; for (uint256 i; i < 5; i++) if (js[i] == a) key = 0x3000 + i;
+        bytes32 c1 = bytes32(uint256(11));
+        j2.commitFor(jid, a, c1, _sig(key, j2.commitDigest(jid, 1, a, c1)));
+        (, , , , bytes32 stored) = j2.seatOf(jid, 1, a); assertEq(stored, c1);
+    }
+    // JF7: a contract wallet can commit by signature and is slashed for double-signing like anyone else
+    function test_a_contract_wallet_juror_commits_by_signature_and_is_slashed_for_signing_twice() public {
+        MockRandom r2 = new MockRandom(); JuryArbiter j2 = new JuryArbiter(m, _cfgWith(address(r2))); r2.setArbiter(j2);
+        Wallet1271[5] memory w5;
+        for (uint256 i; i < 5; i++) { w5[i] = new Wallet1271(vm.addr(0x2000 + i)); tok.mint(address(w5[i]), MIN); w5[i].bondIn(j2, tok, MIN); }
+        tok.approve(address(j2), type(uint256).max);
+        I.Terms memory t = _terms(); t.arbiter = address(j2);
+        vm.prank(poster); bytes32 jid = m.post(t);
+        vm.prank(worker); m.accept(jid, 0); vm.prank(worker); m.deliver(jid, bytes32(uint256(1)));
+        vm.prank(poster); m.reject(jid, bytes32(uint256(2))); vm.prank(worker); m.dispute(jid);
+        j2.openCase(jid); j2.startDraw(jid); r2.deliver(1, 5);
+        (,,,,,, address[] memory seats) = j2.roundOf(jid, 1); assertEq(seats.length, 5);
+        // find the wallet that is seated first and the key that belongs to it
+        address a = seats[0]; uint256 key; for (uint256 i; i < 5; i++) if (address(w5[i]) == a) key = 0x2000 + i;
+        bytes32 c1 = bytes32(uint256(11)); bytes32 c2 = bytes32(uint256(22));
+        bytes memory s1 = _sig(key, j2.commitDigest(jid, 1, a, c1)); bytes memory s2 = _sig(key, j2.commitDigest(jid, 1, a, c2));
+        j2.commitFor(jid, a, c1, s1);                                                                // a contract wallet's signature is accepted
+        (, , , , bytes32 stored) = j2.seatOf(jid, 1, a); assertEq(stored, c1);
+        vm.prank(reporter); j2.reportEquivocation(jid, 1, a, c1, s1, c2, s2);
+        (uint128 stake,,) = j2.jurors(a); assertEq(stake, 0, "signing twice cost the whole stake");
+        vm.expectRevert(JuryArbiter.BadProof.selector); j2.commitFor(jid, seats[1], c1, s1);         // a signature for another juror proves nothing
+    }
+    function _cfgWith(address source) internal view returns (JuryArbiter.Config memory c) { c = _cfg(); c.randomSource = source; }
+    function _sig(uint256 key, bytes32 digest) internal pure returns (bytes memory) { (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest); return abi.encodePacked(r, s, v); }
 }

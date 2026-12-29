@@ -26,7 +26,7 @@ contract GasPaths is Test {
     }
     function _t(address arbiter) internal view returns (I.Terms memory t) {
         t = I.Terms({token: address(tok), reward: 1000e6, bond: 100e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _g(uint256 g0) internal view returns (uint256) { return g0 - gasleft(); }
 

@@ -19,7 +19,7 @@ contract ForkVrfEndToEndTest is Test {
         MockToken tok = new MockToken();
         TokyoWork m = new TokyoWork(0, address(0), address(0x51), address(0), address(0), address(0));
         address predictedJury = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        src = new ChainlinkVrfSource(IVRFV2PlusWrapper(wrapperAddr), predictedJury, 1_500_000, 3);
+        src = new ChainlinkVrfSource(IVRFV2PlusWrapper(wrapperAddr), predictedJury, 1_500_000, 3, 1 ether);
         JuryArbiter.Config memory c = JuryArbiter.Config({bondToken: address(tok), randomSource: address(src), sink: address(0xDEAD), minStake: 100e6, missedSlash: 20e6, caseFee: 10e6, appealBond: 50e6,
             seats1: 5, quorum1: 3, seats2: 7, quorum2: 5, commitWindow: 2 hours, revealWindow: 2 hours, appealWindow: 6 hours, randomTimeout: 1 hours, weakWindow: 1 hours});
         jury = new JuryArbiter(m, c); assertEq(address(jury), predictedJury);
@@ -28,7 +28,7 @@ contract ForkVrfEndToEndTest is Test {
         tok.mint(poster, 1e12); vm.prank(poster); tok.approve(address(m), type(uint256).max); tok.mint(address(this), 1e12); tok.approve(address(jury), type(uint256).max);
         for (uint256 i = 1; i <= 14; i++) { address j = vm.addr(0x1000 + i); tok.mint(j, 100e6); vm.prank(j); tok.approve(address(jury), type(uint256).max); vm.prank(j); jury.bond(100e6); }
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: 0, deadline: uint64(block.timestamp + 10 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 3 days,
-            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(jury), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(poster); id = m.post(t);
         vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, bytes32(uint256(1)));
         vm.prank(poster); m.reject(id, bytes32(uint256(2))); vm.prank(worker); m.dispute(id);

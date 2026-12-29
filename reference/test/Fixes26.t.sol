@@ -24,7 +24,7 @@ contract Fixes26Test is Test {
     }
     function _t(uint256 reward, uint64 daysOut) internal view returns (I.Terms memory) {
         return I.Terms({token: address(tok), reward: reward, bond: 0, deadline: uint64(block.timestamp + uint256(daysOut) * 1 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _mainJob() internal returns (bytes32 id) {
         vm.prank(poster); id = m.post(_t(R, 3));

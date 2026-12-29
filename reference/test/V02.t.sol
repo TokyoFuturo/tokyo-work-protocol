@@ -37,7 +37,7 @@ contract V02Test is Test {
     function _fund(TokyoWork mk, MockToken t) internal { address[3] memory who = [poster, worker, arb]; for (uint256 i; i < 3; i++) { t.mint(who[i], 1e12); vm.prank(who[i]); t.approve(address(mk), type(uint256).max); } }
     function _t(address token, address arbiter) internal view returns (I.Terms memory t) {
         t = I.Terms({token: token, reward: R, bond: 50e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _post(TokyoWork mk, address token, address arbiter) internal returns (bytes32 id) { vm.prank(poster); id = mk.post(_t(token, arbiter)); }
     function _paid(TokyoWork mk, bytes32 id) internal { vm.prank(worker); mk.accept(id, 0); vm.prank(worker); mk.deliver(id, keccak256("w")); vm.prank(poster); mk.approve(id); }
@@ -125,6 +125,28 @@ contract V02Test is Test {
     }
 
     // ---- ValidationArbiter
+    function test_a_squatted_validation_slot_can_be_passed_with_a_salt() public {
+        MockValidation mv = new MockValidation(); ValidationArbiter va = new ValidationArbiter(m, IValidationRegistry(address(mv))); address validator = address(0xA11D);
+        reg.setOwner(5, worker);
+        bytes32 id = _post(m, address(tok), address(va));
+        vm.prank(poster); va.bind(id, validator);
+        vm.prank(worker); m.accept(id, 5);
+        vm.prank(worker); m.deliver(id, keccak256("w"));
+        vm.prank(poster); m.reject(id, keccak256("bad"));
+        vm.prank(worker); m.dispute(id);
+        bytes32 rh = m.receiptOf(id);
+        mv.set(rh, address(0xBAD), 999, 0);                                                       // somebody else took the plain slot first
+        bytes32 salt = keccak256("s"); mv.set(keccak256(abi.encode(rh, salt)), validator, 5, 70);
+        vm.warp(vm.getBlockTimestamp() + 1 hours);
+        vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);
+        vm.expectRevert(ValidationArbiter.NotPinned.selector); va.ruleSalted(id, salt);          // no salt may count before one is pinned
+        vm.prank(poster); va.pinSalt(id, salt);
+        vm.expectRevert(ValidationArbiter.SaltAlreadyPinned.selector); va.rule(id);
+        vm.expectRevert(ValidationArbiter.WrongSalt.selector); va.ruleSalted(id, keccak256("other"));
+        va.ruleSalted(id, salt);
+        assertEq(m.workerBpsOf(id), 7_000);
+    }
+
     function test_validation_arbiter_full_flow() public {
         MockValidation mv = new MockValidation(); ValidationArbiter va = new ValidationArbiter(m, IValidationRegistry(address(mv))); address validator = address(0xA11D);
         reg.setOwner(5, worker);
@@ -140,12 +162,33 @@ contract V02Test is Test {
         bytes32 rh = m.receiptOf(id);
         mv.set(rh, address(0xBAD), 5, 100); vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);   // wrong validator
         mv.set(rh, validator, 6, 100);      vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);   // wrong agent
-        mv.set(rh, validator, 5, 101);      vm.warp(block.timestamp + 1 hours); vm.expectRevert(ValidationArbiter.BadResponse.selector); va.rule(id);
+        mv.set(rh, validator, 5, 101);      vm.warp(vm.getBlockTimestamp() + 1 hours); vm.expectRevert(ValidationArbiter.BadResponse.selector); va.rule(id);
         uint256 w0 = tok.balanceOf(worker); uint256 p0 = tok.balanceOf(poster);
         mv.set(rh, validator, 5, 70); vm.expectRevert(ValidationArbiter.NoResult.selector); va.rule(id);   // a result must stand for the finality delay first
-        vm.warp(block.timestamp + 1 hours); va.rule(id);                                                  // anyone may call
+        vm.warp(vm.getBlockTimestamp() + 1 hours); va.rule(id);                                                  // anyone may call
         assertEq(tok.balanceOf(worker) - w0, (R * 70) / 100 + 50e6); assertEq(tok.balanceOf(poster) - p0, R - (R * 70) / 100);
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Rejected));
+    }
+    // ---- second-pass fixes: validator conflicts and agent-less accept
+    function test_validation_arbiter_refuses_the_poster_or_the_worker_as_validator() public {
+        MockValidation mv = new MockValidation(); ValidationArbiter va = new ValidationArbiter(m, IValidationRegistry(address(mv)));
+        bytes32 id = _post(m, address(tok), address(va));
+        vm.prank(poster); vm.expectRevert(ValidationArbiter.ConflictedValidator.selector); va.bind(id, poster);
+        vm.prank(poster); va.bind(id, worker);                                                      // the worker is not known yet, so bind cannot refuse it
+        vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, keccak256("w"));
+        vm.prank(poster); m.reject(id, keccak256("bad")); vm.prank(worker); m.dispute(id);
+        mv.set(m.receiptOf(id), worker, 0, 100); vm.warp(block.timestamp + 1 hours);
+        vm.expectRevert(ValidationArbiter.ConflictedValidator.selector); va.rule(id);               // but it cannot rule on its own work
+    }
+    function test_validation_arbiter_still_rules_when_the_worker_accepted_without_an_agent_id() public {
+        MockValidation mv = new MockValidation(); ValidationArbiter va = new ValidationArbiter(m, IValidationRegistry(address(mv))); address validator = address(0xA11D);
+        bytes32 id = _post(m, address(tok), address(va));
+        vm.prank(poster); va.bind(id, validator);
+        vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, keccak256("w"));
+        vm.prank(poster); m.reject(id, keccak256("bad")); vm.prank(worker); m.dispute(id);
+        mv.set(m.receiptOf(id), validator, 0, 0); vm.warp(block.timestamp + 1 hours);
+        va.rule(id);                                                                                // the validator said 0: the worker gets nothing, not the lapse share
+        assertEq(uint8(m.statusOf(id)), uint8(I.Status.Rejected)); assertEq(m.workerBpsOf(id), 0);
     }
     function test_validation_arbiter_bind_only_while_open_and_only_for_its_own_jobs() public {
         MockValidation mv = new MockValidation(); ValidationArbiter va = new ValidationArbiter(m, IValidationRegistry(address(mv)));
@@ -161,6 +204,7 @@ contract V02Test is Test {
         address[] memory mem = new address[](3); mem[0] = a; mem[1] = b; mem[2] = c;
         uint16[] memory sh = new uint16[](3); sh[0] = 5000; sh[1] = 3000; sh[2] = 2000;
         SplitWorker team = new SplitWorker(m, mem, sh);
+        for (uint256 q; q < mem.length; q++) { vm.prank(mem[q]); team.join(); }
         bytes32 id = _post(m, address(tok), address(0));
         tok.mint(a, 50e6); vm.prank(a); tok.approve(address(team), 50e6);                             // the accepting member funds the bond from their own balance
         vm.prank(worker); vm.expectRevert(SplitWorker.NotMember.selector); team.accept(id, 0);
@@ -242,7 +286,7 @@ contract V02HandoverTest is HandoverBase {
         TokyoWork mk = new TokyoWork(0, address(0), address(0x51), address(0), address(idr), address(ctl));
         address[3] memory who = [alice, bob, carol]; for (uint256 i; i < 3; i++) { vm.prank(who[i]); tok.approve(address(mk), type(uint256).max); }
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(alice); bytes32 j1 = mk.post(t); vm.prank(alice); bytes32 j2 = mk.post(t); vm.prank(alice); bytes32 j3 = mk.post(t); vm.prank(alice); bytes32 j4 = mk.post(t);
         vm.prank(carol); vm.expectRevert(I.BadAgent.selector); mk.accept(j1, AG);                       // a stranger cannot
         vm.prank(bob); mk.accept(j1, AG);                                                                // the controller can

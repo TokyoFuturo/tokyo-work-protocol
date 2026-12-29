@@ -44,7 +44,7 @@ contract KillersWork is Test {
     function _fund(address who, MockToken t) internal { t.mint(who, 1e15); vm.prank(who); t.approve(address(m), type(uint256).max); }
     function _terms(address token, address arbiter, uint256 reward, uint256 bond) internal view returns (I.Terms memory t) {
         t = I.Terms({token: token, reward: reward, bond: bond, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
     }
     function _post(I.Terms memory t) internal returns (bytes32 id) { vm.prank(poster); id = m.post(t); }
 
@@ -203,6 +203,8 @@ contract KillersHandover is Test {
         vm.prank(bob); idr.transferFrom(bob, alice, AG); ctl.sync(AG);
         vm.prank(alice); idr.approve(address(sale), AG);
         assertEq(ctl.controllerOf(AG), alice); assertEq(ctl.epochOf(AG), 3);
+        vm.prank(bob); vm.expectRevert(IAgentSale.Stale.selector); sale.buy(AG, old, _none(), _nokeys(), PRICE);   // the listing died with the change of control
+        _list(AG, alice);
         vm.prank(bob); vm.expectPartialRevert(IAgentSale.SnapshotMismatch.selector); sale.buy(AG, old, _none(), _nokeys(), PRICE);
         bytes32 fresh = _snap(AG); assertTrue(fresh != old);
         vm.prank(bob); sale.buy(AG, fresh, _none(), _nokeys(), PRICE);

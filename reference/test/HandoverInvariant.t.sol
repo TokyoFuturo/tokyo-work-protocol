@@ -114,7 +114,7 @@ contract HandoverHandler is Test {
             if (_ctrl(ag) != c) _fail("non-controller listed");
         } catch {}
     }
-    function cancel(uint256 s, uint256 who) external { uint256 ag = _ag(s); address c = _a(who); vm.prank(c); try sale.cancel(ag) {} catch {} }
+    function cancel(uint256 s, uint256 who) external { uint256 ag = _ag(s); address c = _a(who); address b = _ctrl(ag); vm.prank(c); try sale.cancel(ag) { _markDead(ag, b); } catch {} }   // cancel syncs now, so a stale grant dies there too
     function withdraw(uint256 who) external { address c = _a(who); vm.prank(c); try sale.withdraw(address(tok), c) {} catch {} }
 
     struct Pre { address owner; uint256 buyerBal; uint256 sellerTot; uint256 saleBal; address seller; uint256 price; address nft; uint256 tid; uint256 open; }
