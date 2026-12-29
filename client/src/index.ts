@@ -7,7 +7,7 @@ export interface UnsignedTx { to: Address; data: Hex; value: 0n; chainId: number
 
 export interface Terms {
   token: Address; reward: bigint; bond: bigint; deadline: bigint; reviewWindow: number; escalateWindow: number; rulingWindow: number;
-  rejectBps: number; rulingLapseBps: number; forfeitToPosterBps: number; arbiter: Address; admitter: Address; reservedFor: Address; reservedUntil: bigint;
+  rejectBps: number; rulingLapseBps: number; forfeitToPosterBps: number; silenceBps: number; arbiter: Address; admitter: Address; reservedFor: Address; reservedUntil: bigint;
   contentHash: Hex; parent: Hex;
 }
 
@@ -31,12 +31,17 @@ export class TokyoWorkClient {
 
   /** Terms with safe defaults: no arbiter, no admission, no reservation. The caller supplies the money terms and the content hash. */
   static terms(p: Pick<Terms, "token" | "reward" | "deadline" | "contentHash"> & Partial<Terms>): Terms {
-    return { bond: 0n, reviewWindow: 86400, escalateWindow: 86400, rulingWindow: 259200, rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0,
+    return { bond: 0n, reviewWindow: 86400, escalateWindow: 86400, rulingWindow: 259200, rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10000,
       arbiter: ZERO, admitter: ZERO, reservedFor: ZERO, reservedUntil: 0n, parent: ZERO32, ...p };
   }
 
   // ---- approvals (the market pulls reward + fee at post, and the bond at accept)
-  approveToken(token: Address, spender: Address, amount: bigint): UnsignedTx { return this.tx(token, ERC20_APPROVE, "approve", [spender, amount], `Allow ${spender} to move ${amount} of ${token}`); }
+  approveToken(token: Address, spender: Address, amount: bigint): UnsignedTx {
+    const ok = [this.opts.market, this.opts.arbiter].some((a) => a && a.toLowerCase() === spender.toLowerCase());
+    if (!ok) throw new Error("refused: the spender must be the configured market or arbiter");
+    if (amount >= 1n << 255n) throw new Error("refused: no unlimited approvals; approve the exact amount");
+    return this.tx(token, ERC20_APPROVE, "approve", [spender, amount], `Allow ${spender} to move ${amount} of ${token}`);
+  }
 
   // ---- the lifecycle
   post(t: Terms) { return this.m("post", [t], `Post a job: reward ${t.reward} of ${t.token}`); }
