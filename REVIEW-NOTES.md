@@ -1,4 +1,4 @@
-# Review notes: limits and open questions (v0.6, 26 Dec 2026)
+# Review notes: limits and open questions (v0.7, 26 Dec 2026)
 
 A map for reviewers. Each item says what is true, how we know, and where to push. Start with the first section.
 
@@ -16,6 +16,8 @@ A map for reviewers. Each item says what is true, how we know, and where to push
 - **Appeal rule.** The appellant's bond is refunded if the second panel's median differs from the first by more than 500 bps, otherwise it goes to the second panel.
 - **Chainlink source: what was and was not checked.** Checked with a mock wrapper: payment of the quoted price, the native-payment flag and its tag, one word per request, only the jury may request, only the wrapper may call back, a failing jury cannot block the wrapper, an unfunded source degrades to the weaker draw after `randomTimeout`. Checked on a Base fork (read-only): the wrapper answers the price read and its code contains the `requestRandomWordsInNative` selector (a first draft used a wrong function name; this check caught it). NOT checked: a real request and callback (needs funds and a signing step); the callback gas on a real chain (the mock measured about 377 000 gas for a 5-seat draw; the source requires a limit of at least 1 000 000; the 7-seat appeal draw was not measured separately); that the payment flag is honoured.
 - **Mutation check:** 38 injected errors in `JuryArbiter` and `ChainlinkVrfSource`, 35 killed, 3 equivalent survivors argued in `MUTATION-V05.md`. The full run was not repeated after the last two tests; the three related mutants were re-run alone.
+
+- **Known costs of the v0.7 jury design (read before attacking it).** (1) Sybils bonded after round 1 cannot sit on the appeal panel, but a flood of them can still make the appeal draw fail; the case then closes through `closeStuckCase`, the appeal bond goes back and the first outcome stands. That is safe but not free. (2) A juror who holds an open seat cannot withdraw until someone calls `settleRound`; jurors have the incentive to do it themselves. (3) `appeal` checks the pool size, not how many jurors the parties' exclusions leave, so an appeal can be accepted and then closed as stuck. (4) Selective non-reveal costs `missedSlash` per seat and is not otherwise prevented. (5) An equivocation proven after a round settles slashes the stake but cannot change that round's outcome. (6) The team exclusion calls `isMember` with a 30,000 gas cap; a hostile worker contract can make it fail open.
 
 ## Open by design (carried from v0.4)
 - **Zero-bond squatter.** Someone can accept an open job with no bond and never deliver. Use a bond or a short deadline.
