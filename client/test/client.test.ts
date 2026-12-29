@@ -100,3 +100,10 @@ test("the client source holds no key, signs nothing and sends nothing", () => {
     for (const bad of ["privateKey", "privateKeyToAccount", "signTransaction", "sendTransaction", "sendRawTransaction", "signMessage", "createWalletClient", "mnemonic"]) assert.ok(!s.includes(bad), `${f} mentions ${bad}`);
   }
 });
+
+test("approvals go only to the configured market or arbiter, never unlimited", () => {
+  const c = mk();
+  assert.throws(() => c.approveToken(token, "0x000000000000000000000000000000000000dEaD", 1n), /refused/);
+  assert.throws(() => c.approveToken(token, market, (1n << 256n) - 1n), /refused/);
+  assert.equal(c.approveToken(token, arbiter, 1n).to, token);
+});
