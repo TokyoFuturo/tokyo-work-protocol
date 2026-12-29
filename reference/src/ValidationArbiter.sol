@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.24;
 
-import {ITokyoWork} from "./ITokyoWork.sol";
+import {ITokyoWork, ITokyoWorkReputation} from "./ITokyoWork.sol";
 
 /// @dev The part of the ERC-8004 validation registry this arbiter reads (draft read 24 Dec 2026; verify against the final text).
 interface IValidationRegistry {
@@ -18,8 +18,11 @@ contract ValidationArbiter {
     ITokyoWork public immutable market;
     IValidationRegistry public immutable registry;
     mapping(bytes32 => address) public validatorOf;
+    mapping(bytes32 => bool) public pinned;       // a salt has been pinned for this job
+    mapping(bytes32 => bytes32) public saltOf;    // the one salt that counts, once pinned
 
     event Bound(bytes32 indexed id, address indexed validator);
+    event SaltPinned(bytes32 indexed id, bytes32 salt);
     event Ruled(bytes32 indexed id, address indexed validator, uint8 response);
 
     error NotPoster();
@@ -27,6 +30,15 @@ contract ValidationArbiter {
     error BadStatus();
     error AlreadyBound();
     error NotBound();
+    error ConflictedValidator();
+    error BadValidator();
+    error WindowTooShort();
+    error NotParty();      // only the poster or the worker may pin a salt
+    error AlreadyPinned();
+    error NotPinned();
+    error WrongSalt();
+    error SaltAlreadyPinned();    // a salt is pinned, so the plain request no longer counts
+    error NotBlocked();    // the plain slot is free or already the validator's own: no salt needed
     error NoResult();      // the registry has no (matching) response yet
     error BadResponse();
     error LapseTooLow();   // the job pays the worker too little if the validator stays silent
@@ -44,23 +56,69 @@ contract ValidationArbiter {
         if (j.status != ITokyoWork.Status.Open) revert BadStatus();   // terms must be visible before a worker commits a bond
         if (validatorOf[id] != address(0)) revert AlreadyBound();
         if (j.terms.rulingLapseBps < MIN_LAPSE_BPS) revert LapseTooLow();   // a poster must not bind a validator and keep the work if it goes silent
-        if (validator == address(0)) revert NotBound();
+        if (validator == address(0)) revert BadValidator();
+        if (j.terms.rulingWindow < FINALITY_DELAY + 1 hours) revert WindowTooShort();   // the result must stand for the finality delay and still leave time to rule
+        if (validator == j.poster) revert ConflictedValidator();                // the poster must not be the one who judges
+        if (validator == address(this) || validator == address(market) || validator == address(registry)) revert BadValidator();   // a validator that can never answer (this arbiter, the market, the registry) would only force the lapse rule
+        // A validator that is wrong for another reason (an address with no key and no code, a dead agent) cannot be corrected on a bound job: the poster cancels and posts again.
         validatorOf[id] = validator;
         emit Bound(id, validator);
     }
 
+    /// @notice Rules by the plain request, whose hash is `market.receiptOf(id)`. Reverts `SaltAlreadyPinned` once the job has a pinned salt: from then on only that one request counts.
     function rule(bytes32 id) external {
+        if (pinned[id]) revert SaltAlreadyPinned();
+        _rule(id, market.receiptOf(id));
+    }
+
+    /// @notice The reference registry accepts each request hash once, from the owner of ANY agent, and the receipt hash is public, so someone else can take the plain slot first.
+    ///         Then the poster or the worker may pin ONE salt for the job, once, and the request filed under `keccak256(abi.encode(receiptOf(id), salt))` is the only one that counts.
+    ///         Only one request can ever count, so asking the validator again under other salts, and keeping the answer that suits, gains nothing. Allowed only while the job is Disputed,
+    ///         the validator is bound, and the plain slot is held by someone other than the bound validator (a free slot, or the validator's own request, needs no salt).
+    function pinSalt(bytes32 id, bytes32 salt) external {
         address validator = validatorOf[id];
         if (validator == address(0)) revert NotBound();
         ITokyoWork.Job memory j = market.getJob(id);
         if (j.status != ITokyoWork.Status.Disputed) revert BadStatus();
-        bytes32 requestHash = market.receiptOf(id);
+        if (msg.sender != j.poster && msg.sender != j.worker) revert NotParty();
+        if (pinned[id]) revert AlreadyPinned();
+        (address holder,,,,,) = registry.getValidationStatus(market.receiptOf(id));
+        if (holder == address(0) || holder == validator) revert NotBlocked();
+        pinned[id] = true; saltOf[id] = salt;
+        emit SaltPinned(id, salt);
+    }
+
+    /// @notice As `rule`, for the pinned salt. A validator MUST answer one request per receipt, and its answer MUST depend on the receipt alone, never on the salt.
+    function ruleSalted(bytes32 id, bytes32 salt) external {
+        if (!pinned[id]) revert NotPinned();
+        if (salt != saltOf[id]) revert WrongSalt();
+        _rule(id, keccak256(abi.encode(market.receiptOf(id), salt)));
+    }
+
+    function _rule(bytes32 id, bytes32 requestHash) private {
+        address validator = validatorOf[id];
+        if (validator == address(0)) revert NotBound();
+        ITokyoWork.Job memory j = market.getJob(id);
+        if (j.status != ITokyoWork.Status.Disputed) revert BadStatus();
         (address v, uint256 agentId, uint8 response, bytes32 responseHash, , uint256 last) = registry.getValidationStatus(requestHash);
         // In the ERC-8004 reference registry a request that is still pending reads as response 0 with a non-zero lastUpdate and an empty responseHash.
         // So a result counts only if the validator also supplied a response hash.
-        if (responseHash == bytes32(0) || last == 0 || v != validator || agentId != j.agentId || j.agentId == 0 || block.timestamp < last + FINALITY_DELAY) revert NoResult();
+        if (responseHash == bytes32(0) || last == 0 || v != validator || (j.agentId != 0 && agentId != j.agentId) || block.timestamp < last + FINALITY_DELAY) revert NoResult();
+        if (last < j.deliveredAt) revert NoResult();                              // an answer given before the work existed (to a receipt hash someone predicted) is not a judgement of it
+        if (validator == j.worker || (j.agentId != 0 && _isAgentAccount(j.agentId, validator))) revert ConflictedValidator();   // nor may the validator judge its own work, or the work of the agent it controls
         if (response > 100) revert BadResponse();
         market.resolve(id, uint16(response) * 100);
         emit Ruled(id, validator, response);
+    }
+
+    /// @dev True if `who` is the owner or the agent wallet of ERC-8004 id `agentId` in the market's identity registry. Gas-capped, never reverts. A validator that is the worker's own agent wallet is the worker.
+    function _isAgentAccount(uint256 agentId, address who) internal view returns (bool) {
+        address reg;
+        try ITokyoWorkReputation(address(market)).identityRegistry() returns (address r) { reg = r; } catch { return false; }
+        if (reg == address(0) || reg.code.length == 0) return false;
+        (bool ok1, bytes memory r1) = reg.staticcall{gas: 150_000}(abi.encodeWithSelector(0x6352211e, agentId));
+        if (ok1 && r1.length == 32 && abi.decode(r1, (uint256)) == uint256(uint160(who))) return true;
+        (bool ok2, bytes memory r2) = reg.staticcall{gas: 50_000}(abi.encodeWithSignature("getAgentWallet(uint256)", agentId));
+        return ok2 && r2.length == 32 && abi.decode(r2, (uint256)) == uint256(uint160(who));
     }
 }

@@ -12,6 +12,7 @@ interface IAgentControl {
     error NotController();
     error Unsupported();      // the agent's binding is not an ERC-721 token
     error BadExpiry();
+    error BadOperator();      // grantOperator: the zero address cannot be an operator
     error Unreadable();       // `sync` refuses to record a change of controller it could not read cleanly (starved gas, a hostile or broken token)
 
     /// @notice The ERC-721 whose owner controls the agent: the ERC-8217 bound token if the agent has an ERC721 binding, otherwise the ERC-8004 agent token itself.

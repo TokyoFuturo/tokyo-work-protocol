@@ -5,14 +5,15 @@ import {ITokyoWork} from "./ITokyoWork.sol";
 
 /// @title JobStats
 /// @notice Reference companion: per-worker counters read from finished jobs of any ITokyoWork market. It is not part of the core, has no owner and no state that anyone cannot reproduce from events.
-/// @dev `record` is permissionless and counts each (market, job) once. Counts are facts about the market, not a score. The number a consumer should care about is `counterparties`: wash trading between two wallets raises `paid` but not `counterparties`.
+/// @dev WARNING FOR READERS: `record` accepts ANY contract as `market` and trusts what it says, so anyone can create a fake market that mints finished jobs. Counters are keyed by market address: a consumer MUST read `statsOf(market, worker)` only for markets it already trusts (an allowlist it keeps), and never sum across markets it did not choose. `record` is permissionless and counts each (market, job) once. Counts are facts about the market, not a score. The number a consumer should care about is `counterparties`: wash trading between two wallets raises `paid` but not `counterparties`.
 contract JobStats {
     struct Stats {
-        uint32 paid;            // jobs that ended Paid in full
+        uint32 paid;            // jobs that ended Paid in full after the poster approved (or a ruling or lapse paid in full)
+        uint32 silence;         // jobs paid (in full, or the `silenceBps` share) only because the poster said nothing and the worker claimed after the review window; `paid` and `split` do not include these
         uint32 split;           // jobs where the worker was paid part of the reward (a split ruling, or a standing rejection that pays a share)
         uint32 rejected;        // jobs where the worker was paid nothing after a rejection or ruling
         uint32 refunded;        // jobs that ended Refunded (the worker abandoned or ran out of time)
-        uint32 counterparties;  // distinct posters among all counted jobs
+        uint32 counterparties;  // distinct posters who actually paid this worker
     }
 
     mapping(address market => mapping(address worker => Stats)) private _stats;
@@ -35,17 +36,25 @@ contract JobStats {
         recorded[address(market)][id] = true;
         Stats storage st = _stats[address(market)][j.worker];
         if (s == ITokyoWork.Status.Paid) {
-            st.paid++;
+            _countPoster(address(market), j.worker, j.poster, st);
+            if (market.outcomeOf(id) == ITokyoWork.Outcome.Silence) st.silence++; else st.paid++;
             _paidVolume[address(market)][j.worker][j.terms.token] += j.terms.reward;
         } else if (s == ITokyoWork.Status.Rejected) {
-            uint16 bps = market.workerBpsOf(id);
-            if (bps > 0) { st.split++; _paidVolume[address(market)][j.worker][j.terms.token] += (j.terms.reward * bps) / 10_000; }
+            uint256 share = (j.terms.reward * market.workerBpsOf(id)) / 10_000;
+            if (share > 0) {   // judged on what was actually paid: a share that rounds to zero is a non-payment
+                _countPoster(address(market), j.worker, j.poster, st);
+                if (market.outcomeOf(id) == ITokyoWork.Outcome.Silence) st.silence++; else st.split++;   // a partial payment because the poster said nothing is silence, not a ruling
+                _paidVolume[address(market)][j.worker][j.terms.token] += share;
+            }
             else st.rejected++;
         } else {
             st.refunded++;
         }
-        if (!_seen[address(market)][j.worker][j.poster]) { _seen[address(market)][j.worker][j.poster] = true; st.counterparties++; }
         emit Recorded(address(market), id, j.worker, s);
+    }
+
+    function _countPoster(address market, address worker, address poster, Stats storage st) private {
+        if (!_seen[market][worker][poster]) { _seen[market][worker][poster] = true; st.counterparties++; }
     }
 
     function statsOf(address market, address worker) external view returns (Stats memory) { return _stats[market][worker]; }

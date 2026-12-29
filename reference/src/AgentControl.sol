@@ -16,7 +16,7 @@ contract AgentControl is IAgentControl {
     mapping(uint256 => mapping(address => mapping(bytes32 => Grant))) private _grants;
     mapping(uint256 => uint256) private _opChanges;
 
-    constructor(address identity_, address binding8217_) { identity = identity_; binding8217 = binding8217_; }
+    constructor(address identity_, address binding8217_) { if (identity_ == address(0)) revert Unsupported(); identity = identity_; binding8217 = binding8217_; }
 
     // ---------------------------------------------------------------- who controls the agent
     /// @dev Reverts `Unsupported` for a binding that is not an ERC-721 token. Views that third parties call (`controllerOf`, `isOperator`, `epochOf`) never revert for that reason.
@@ -37,7 +37,7 @@ contract AgentControl is IAgentControl {
                 if (r.length != 96) return (false, address(0), 0);
                 uint256 std = uint256(bytes32(r)); uint256 bound; uint256 tid;
                 assembly { bound := mload(add(r, 64)) tid := mload(add(r, 96)) }
-                if (std == 0 && bound <= type(uint160).max) return (true, address(uint160(bound)), tid);
+                if (std == 0 && bound != 0 && bound <= type(uint160).max) return (true, address(uint160(bound)), tid);   // a binding to the zero address controls nothing
                 return (false, address(0), 0);
             }
             if (!(r.length == 36 && bytes4(r) == bytes4(keccak256("UnknownAgent(uint256)")))) return (false, address(0), 0);
@@ -62,8 +62,13 @@ contract AgentControl is IAgentControl {
 
     // ---------------------------------------------------------------- epochs
     function epochOf(uint256 agentId) public view returns (uint64) {
-        State memory st = _s[agentId];
         (bool ok, address c) = _controller(agentId);
+        return _epochGiven(agentId, ok, c);
+    }
+
+    /// @dev The epoch for a controller read already made. `isOperator` uses this so the controller is read ONCE: two reads under a gas cap could disagree and revive a grant.
+    function _epochGiven(uint256 agentId, bool ok, address c) internal view returns (uint64) {
+        State memory st = _s[agentId];
         if (!ok) return st.epoch;                                   // unreadable: report what was recorded, never a manufactured change
         return (st.epoch == 0 || c != st.controller) ? st.epoch + 1 : st.epoch;
     }
@@ -98,6 +103,7 @@ contract AgentControl is IAgentControl {
     function grantOperator(uint256 agentId, address operator, bytes32 scope, uint64 expiresAt) external {
         uint64 e = sync(agentId);
         if (msg.sender != _s[agentId].controller || msg.sender == address(0)) revert NotController();
+        if (operator == address(0)) revert BadOperator();
         if (expiresAt <= block.timestamp || expiresAt > block.timestamp + 365 days) revert BadExpiry();
         _grants[agentId][operator][scope] = Grant(e, expiresAt);
         _opChanges[agentId] += 1;
@@ -107,6 +113,7 @@ contract AgentControl is IAgentControl {
     function revokeOperator(uint256 agentId, address operator, bytes32 scope) external {
         sync(agentId);
         if (msg.sender != _s[agentId].controller || msg.sender == address(0)) revert NotController();
+        if (_grants[agentId][operator][scope].expiresAt == 0) return;   // nothing to revoke: no event, no change counted, so a snapshot is not spoiled by a no-op
         delete _grants[agentId][operator][scope];
         _opChanges[agentId] += 1;
         emit OperatorRevoked(agentId, operator, scope);
@@ -115,9 +122,9 @@ contract AgentControl is IAgentControl {
     function supportsInterface(bytes4 i) external pure returns (bool) { return i == 0x01ffc9a7 || i == type(IAgentControl).interfaceId; }
 
     function isOperator(uint256 agentId, address operator, bytes32 scope) external view returns (bool) {
-        (bool readable,) = _controller(agentId);
-        if (!readable) return false;                                      // an unsupported binding or an unreadable or burned control token has no operators
-        uint64 e = epochOf(agentId);
+        (bool readable, address c) = _controller(agentId);                // one read, used for both the check and the epoch
+        if (!readable || operator == address(0)) return false;            // an unsupported binding or an unreadable or burned control token has no operators; the zero address is never one
+        uint64 e = _epochGiven(agentId, readable, c);
         Grant memory g = _grants[agentId][operator][scope];
         if (g.epoch == e && block.timestamp < g.expiresAt) return true;
         if (scope == bytes32(0)) return false;

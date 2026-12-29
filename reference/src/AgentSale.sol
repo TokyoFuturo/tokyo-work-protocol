@@ -11,11 +11,16 @@ contract AgentSale is IAgentSale {
     uint256 private constant TRANSFER_GAS = 200_000;
 
     mapping(uint256 => Listing) private _listings;
+    mapping(uint256 => uint64) private _listedEpoch;   // the control epoch the listing was made in
     mapping(address => uint256) private _owed;
     mapping(address => mapping(address => uint256)) private _credit;
     uint256 private _lock = 1;
 
-    constructor(IAgentControl control_, address identity_) { control = control_; identity = identity_; }
+    constructor(IAgentControl control_, address identity_) {
+        control = control_; identity = identity_;
+        (bool ok, bytes memory r) = address(control_).staticcall(abi.encodeWithSignature("identity()"));
+        if (!ok || r.length != 32 || abi.decode(r, (address)) != identity_) revert BadListing();   // one sale per identity registry: the control and the sale must agree
+    }
 
     modifier nonReentrant() { if (_lock != 1) revert Reentrant(); _lock = 2; _; _lock = 1; }
 
@@ -78,6 +83,8 @@ contract AgentSale is IAgentSale {
 
     /// @dev ERC-8217 `bindingHashOf(agentId)` read from the control contract's binding singleton, so the buyer also pins the exact registration (standard, bound address, token id). Zero when there is no singleton, the agent is unbound or the read fails.
     function _bindingHash(uint256 agentId) internal view returns (bytes32 h) {
+        (address cn, uint256 ct) = _controlTokenOrZero(agentId);
+        if (cn == identity && ct == agentId) return bytes32(0);   // an unbound agent has no registration to pin, whatever the singleton answers
         (bool ok, bytes memory r) = address(control).staticcall{gas: 50_000}(abi.encodeWithSignature("binding8217()"));
         address b = _addr(ok, r);
         if (b == address(0) || b.code.length == 0) return bytes32(0);
@@ -108,7 +115,7 @@ contract AgentSale is IAgentSale {
     // ---------------------------------------------------------------- listing
     function _approved(address nft, uint256 tid, address owner) internal view returns (bool) {
         (bool ok, bytes memory r) = nft.staticcall{gas: 50_000}(abi.encodeWithSignature("getApproved(uint256)", tid));
-        if (ok && r.length == 32 && abi.decode(r, (address)) == address(this)) return true;
+        if (ok && r.length == 32 && abi.decode(r, (uint256)) == uint256(uint160(address(this)))) return true;   // compared as a word: a dirty answer is just a no
         (ok, r) = nft.staticcall{gas: 50_000}(abi.encodeWithSignature("isApprovedForAll(address,address)", owner, address(this)));
         return ok && r.length == 32 && abi.decode(r, (uint256)) == 1;
     }
@@ -117,9 +124,12 @@ contract AgentSale is IAgentSale {
         control.sync(agentId);
         if (control.controllerOf(agentId) != msg.sender || msg.sender == address(0)) revert NotSeller();
         if ((token != address(0) && token.code.length == 0) || price == 0 || expiresAt <= block.timestamp || expiresAt > block.timestamp + MAX_LISTING || onlyBuyer == msg.sender) revert BadListing();
+        if (token != address(0)) { (bool nftOk, bytes memory nftR) = token.staticcall{gas: 30_000}(abi.encodeWithSignature("supportsInterface(bytes4)", bytes4(0x80ac58cd))); if (nftOk && nftR.length == 32 && abi.decode(nftR, (uint256)) == 1) revert BadListing(); }   // an NFT contract is not a price token
         (address nft, uint256 tid) = control.controlToken(agentId);
         if (!_approved(nft, tid, msg.sender)) revert NotApproved();
+        if (!(nft == identity && tid == agentId) && _agentTokenOwner(agentId) != msg.sender) revert AgentTokenNotWithSeller();   // a bound agent whose ERC-8004 token sits elsewhere could never be sold: refuse the listing now
         _listings[agentId] = Listing(msg.sender, token, price, expiresAt, onlyBuyer);
+        _listedEpoch[agentId] = control.epochOf(agentId);
         emit Listed(agentId, msg.sender, token, price, expiresAt, onlyBuyer);
     }
 
@@ -131,6 +141,7 @@ contract AgentSale is IAgentSale {
             address c = control.controllerOf(agentId);
             if (c == l.seller || c == address(0)) revert NotSeller();   // a stranger may cancel only when the controller is readable and is someone else
         }
+        try control.sync(agentId) {} catch {}                                   // every state-changing function syncs first, so a stale operator grant cannot be revived by a cancel in between
         delete _listings[agentId];
         emit ListingCancelled(agentId, msg.sender);
     }
@@ -139,12 +150,22 @@ contract AgentSale is IAgentSale {
     function buy(uint256 agentId, bytes32 expectedSnapshot, address[] calldata markets, string[] calldata metadataKeys, uint256 maxPrice) external payable nonReentrant {
         Listing memory l = _listings[agentId];
         (uint64 epochBefore, bool bound) = _preflight(agentId, l, expectedSnapshot, markets, metadataKeys, maxPrice);
+        bytes32 contentBefore = _contentHash(agentId, metadataKeys);          // read while the listing still stands: the baseline is what the buyer's snapshot saw
         delete _listings[agentId];                                            // effects first
-        bytes32 contentBefore = _contentHash(agentId, metadataKeys);
+        (address nft0, uint256 tid0) = control.controlToken(agentId);       // fixed now: a callback during the payment cannot point the sale at another token
         _pull(l.token, msg.sender, l.price);
-        _handover(agentId, l, bound);
+        _handover(agentId, l, bound, nft0, tid0);
         if (_contentHash(agentId, metadataKeys) != contentBefore) revert Stale();   // a payment token or control NFT called back and changed the URI or metadata after the snapshot check
         _complete(agentId, l, epochBefore, expectedSnapshot);
+        _verifyEnd(agentId, bound, nft0, tid0);                              // after the seller was paid: a payout callback must not take the agent back (revert undoes the whole sale)
+        _noOpenJobs(agentId, markets);                                       // a callback during the payment or payout must not have opened work for the buyer
+    }
+
+    /// @dev Final check, after the last external call: the same control token, held by the buyer, and for a bound agent the ERC-8004 token too.
+    function _verifyEnd(uint256 agentId, bool bound, address nft0, uint256 tid0) internal view {
+        (address nft1, uint256 tid1) = control.controlToken(agentId);
+        if (nft1 != nft0 || tid1 != tid0 || control.controllerOf(agentId) != msg.sender) revert Stale();
+        if (bound && _agentTokenOwner(agentId) != msg.sender) revert Stale();
     }
 
     function _complete(uint256 agentId, Listing memory l, uint64 epochBefore, bytes32 snapshot) internal {
@@ -161,10 +182,10 @@ contract AgentSale is IAgentSale {
         if (msg.sender == l.seller) revert NotForYou();
         if (l.price > maxPrice) revert PriceTooHigh();
         epochBefore = control.sync(agentId);
-        if (control.controllerOf(agentId) != l.seller) revert Stale();
+        if (control.controllerOf(agentId) != l.seller || epochBefore != _listedEpoch[agentId]) revert Stale();   // left the seller and came back: list again
         bytes32 actual = snapshotOf(agentId, markets, metadataKeys);
         if (actual != expectedSnapshot) revert SnapshotMismatch(expectedSnapshot, actual);
-        for (uint256 i; i < markets.length; i++) { uint256 n = _open(markets[i], agentId); if (n != 0) revert OpenJobs(markets[i], n); }
+        _noOpenJobs(agentId, markets);
         (address nft, uint256 tid) = control.controlToken(agentId);
         bound = !(nft == identity && tid == agentId);   // a control token that is another token of the same registry is still a bound agent
         if (bound) {   // the ERC-8004 token must be the seller's and travel with the bound NFT: nobody else may keep authority over the agent's URI, metadata and wallet
@@ -173,9 +194,12 @@ contract AgentSale is IAgentSale {
         }
     }
 
+    function _noOpenJobs(uint256 agentId, address[] calldata markets) internal view {
+        for (uint256 i; i < markets.length; i++) { uint256 n = _open(markets[i], agentId); if (n != 0) revert OpenJobs(markets[i], n); }
+    }
+
     /// @dev Moves the control token and, for a bound agent, the ERC-8004 token. Reverts unless both really moved.
-    function _handover(uint256 agentId, Listing memory l, bool bound) internal {
-        (address nft, uint256 tid) = control.controlToken(agentId);
+    function _handover(uint256 agentId, Listing memory l, bool bound, address nft, uint256 tid) internal {
         if (!_approved(nft, tid, l.seller)) revert NotApproved();
         (bool ok,) = nft.call(abi.encodeWithSignature("transferFrom(address,address,uint256)", l.seller, msg.sender, tid));
         if (!ok || control.controllerOf(agentId) != msg.sender) revert Stale();   // the NFT really moved, or nothing happened
@@ -198,14 +222,14 @@ contract AgentSale is IAgentSale {
             return;
         }
         if (msg.value != 0) revert BadToken();
-        (, bytes memory b0) = token.staticcall(abi.encodeWithSelector(0x70a08231, address(this)));
-        uint256 before = abi.decode(b0, (uint256));
+        uint256 before = _bal(token);
+        if (before == type(uint256).max) revert BadToken();
         (bool ok, bytes memory r) = token.call(abi.encodeWithSelector(0x23b872dd, from, address(this), amount));
         if (!ok || (r.length != 0 && !(r.length == 32 && abi.decode(r, (uint256)) == 1))) revert BadToken();
-        (, bytes memory b1) = token.staticcall(abi.encodeWithSelector(0x70a08231, address(this)));
-        if (abi.decode(b1, (uint256)) - before != amount) revert BadToken();
+        uint256 after_ = _bal(token);
+        if (after_ == type(uint256).max || after_ < before || after_ - before != amount) revert BadToken();   // a short or odd balance answer is BadToken, never a panic
         _owed[token] += amount;
-        if (abi.decode(b1, (uint256)) < _owed[token]) revert Insolvent();
+        if (after_ < _owed[token]) revert Insolvent();
     }
 
     function _bal(address token) private view returns (uint256) {
@@ -214,21 +238,19 @@ contract AgentSale is IAgentSale {
         return (ok && r.length == 32) ? abi.decode(r, (uint256)) : type(uint256).max;
     }
 
-    /// @dev Same rule as the work escrow: a transfer that succeeds with an odd return value is judged by the balance, so funds that left are never also credited.
+    /// @dev Same rule as the work escrow: every transfer that succeeds is judged by the balance, so funds that did not leave are credited and funds that left are never also credited.
     function _send(uint256 agentId, address token, address to, uint256 amount) internal {
         bool ok;
         if (token == address(0)) {
             (ok,) = to.call{value: amount, gas: TRANSFER_GAS}("");
         } else {
             uint256 b0 = _bal(token);
-            bool dirty; bytes memory data = abi.encodeWithSelector(0xa9059cbb, to, amount); uint256 g = TRANSFER_GAS;
-            assembly {
-                ok := call(g, token, 0, add(data, 32), mload(data), 0, 32)
-                if ok { let n := returndatasize() if n { dirty := iszero(and(eq(n, 32), eq(mload(0), 1))) } }
-            }
-            if (ok && dirty) {
+            bytes memory data = abi.encodeWithSelector(0xa9059cbb, to, amount); uint256 g = TRANSFER_GAS;
+            assembly { ok := call(g, token, 0, add(data, 32), mload(data), 0, 32) }
+            if (ok) {                                                       // judged by what the balance did, never by the return value
                 uint256 b1 = _bal(token);
-                ok = b0 != type(uint256).max && b1 != type(uint256).max && b0 >= b1 && b0 - b1 == amount;
+                if (b0 == type(uint256).max || b1 == type(uint256).max) revert BadToken();   // nobody can say whether the money left, so the sale is undone rather than guessed
+                ok = b0 >= b1 && b0 - b1 == amount;
             }
         }
         if (ok) _owed[token] -= amount; else { _credit[token][to] += amount; emit Credited(agentId, token, to, amount); }
@@ -237,13 +259,17 @@ contract AgentSale is IAgentSale {
     function withdraw(address token, address to) external nonReentrant {
         uint256 a = _credit[token][msg.sender];
         if (a == 0) revert NothingOwed();
+        if (to == address(this) || to == address(0)) revert BadToken();   // sending a credit to this contract or to nowhere would burn it
         _credit[token][msg.sender] = 0; _owed[token] -= a;
         if (token == address(0)) {
             (bool sent,) = to.call{value: a}("");
             if (!sent) revert BadToken();
         } else {
-            (bool ok, bytes memory r) = token.call(abi.encodeWithSelector(0xa9059cbb, to, a));
-            if (!ok || (r.length != 0 && !(r.length == 32 && abi.decode(r, (uint256)) == 1))) revert BadToken();
+            uint256 b0 = _bal(token);
+            (bool ok,) = token.call(abi.encodeWithSelector(0xa9059cbb, to, a));
+            if (!ok) revert BadToken();
+            uint256 b1 = _bal(token);                                     // judged by the balance, as in the market: an odd return value must never lock a credit
+            if (b0 == type(uint256).max || b1 == type(uint256).max || b0 < b1 || b0 - b1 != a) revert BadToken();
         }
         emit Withdrawn(token, msg.sender, to, a);
     }

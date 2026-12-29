@@ -24,6 +24,7 @@ interface ITokyoWork {
         uint16  rejectBps;        // share of the reward the worker gets when a rejection stands (0..10000); the bond always returns
         uint16  rulingLapseBps;   // share of the reward the worker gets when the arbiter stays silent (0..10000)
         uint16  forfeitToPosterBps; // on abandonment: share of the bond that goes to the poster, the rest to the market's sink
+    uint16  silenceBps;       // share of the reward the worker gets when the poster says nothing for the whole review window (MIN_SILENCE_BPS..10000); the rest goes back to the poster
         address arbiter;          // rules disputes; address(0) = no dispute path, a rejection stands after `reject`
         address admitter;         // address(0) = anyone may `accept`; otherwise `accept` needs this address's signed admission (ITokyoWorkAdmission)
         address reservedFor;      // address(0) = anyone may accept; otherwise only this worker, until `reservedUntil`
@@ -47,7 +48,7 @@ interface ITokyoWork {
 
     // ---- events (every state change is indexed by job id; one terminal event carries the whole money result) ----
     event JobPosted(bytes32 indexed id, address indexed poster, address indexed token, uint256 reward, uint256 bond, uint64 deadline, bytes32 contentHash, bytes32 parent);
-    event JobTerms(bytes32 indexed id, address arbiter, address admitter, address reservedFor, uint64 reservedUntil, uint32 reviewWindow, uint32 escalateWindow, uint32 rulingWindow, uint16 rejectBps, uint16 rulingLapseBps, uint16 forfeitToPosterBps);
+    event JobTerms(bytes32 indexed id, address arbiter, address admitter, address reservedFor, uint64 reservedUntil, uint32 reviewWindow, uint32 escalateWindow, uint32 rulingWindow, uint16 rejectBps, uint16 rulingLapseBps, uint16 forfeitToPosterBps, uint16 silenceBps);
     event JobAccepted(bytes32 indexed id, address indexed worker, uint256 bond, uint256 agentId);
     event JobDelivered(bytes32 indexed id, address indexed worker, bytes32 deliverable);
     event JobRejected(bytes32 indexed id, address indexed poster, bytes32 reasonHash);
@@ -63,6 +64,7 @@ interface ITokyoWork {
     // ---- errors ----
     error BadTerms();
     error BadStatus();
+    error NotSettled();
     error NotPoster();
     error NotWorker();
     error NotArbiter();
@@ -86,6 +88,7 @@ interface ITokyoWork {
     error NoAdmission();     // the job has no admitter: use accept
     error BadAdmission();    // wrong signer, wrong worker or wrong job
     error AdmissionExpired();
+    error BadConfig();       // constructor: fee above the maximum, a zero sink, or a fee with no recipient
 
     // ---- lifecycle (state-changing) ----
     /// @notice Escrow `terms.reward` plus the market fee and open a job. Returns the id: keccak256(abi.encode(chainid, market, poster, posterNonce)).
@@ -144,6 +147,8 @@ interface ITokyoWork {
     function sink() external view returns (address);
     /// @notice Share of the reward, in basis points, the worker was paid when the job ended by approval, silence, a standing rejection or a ruling (10000 = paid in full, 0 = nothing). Zero for a job that has not been settled that way (open, cancelled, expired).
     function workerBpsOf(bytes32 id) external view returns (uint16);
+    /// @notice How the job ended: `Approved` (the poster approved), `Silence` (the poster said nothing and the worker claimed after the review window), `RejectionStood`, `RulingWorker`, `RulingSplit`, `RulingLapse`, `Expired` or `Cancelled`. Reverts `NotSettled` for a job that has not ended. A reader that scores workers SHOULD treat `Silence` as weaker evidence of good work than `Approved`, because no one judged the delivery.
+    function outcomeOf(bytes32 id) external view returns (Outcome);
 }
 
 /// @notice Extension: reserved and held jobs, and binding a job to a winning sealed bid (ERC-8469 style tender).
@@ -197,5 +202,5 @@ interface ITokyoWorkAdmission {
     /// @notice Same effects as `accept`, plus a voucher signed by `terms.admitter` (an EOA signature, or an ERC-1271 contract). `voucherDeadline` is a unix time.
     function acceptWithAdmission(bytes32 id, uint256 agentId, uint64 voucherDeadline, bytes calldata signature) external;
     /// @notice The EIP-712 digest the admitter signs (`keccak256("\x19\x01", domainSeparator, structHash)`). Domain: `EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)` with name "TokyoWork", version "1", the chain id and this market. Struct: `Accept(bytes32 id,address worker,uint64 deadline,uint256 reward)` where `reward` is the job's current reward, so a voucher goes stale if the reward changes. An ERC-1271 admitter receives this digest.
-    function admissionDigest(bytes32 id, address worker, uint64 voucherDeadline) external view returns (bytes32);
+    function admissionDigest(bytes32 id, address worker, uint256 agentId, uint64 voucherDeadline) external view returns (bytes32);
 }
