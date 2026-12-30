@@ -11,7 +11,7 @@ import {ChainlinkVrfSource, IVRFV2PlusWrapper} from "../src/ChainlinkVrfSource.s
 
 /// @notice TEST NETWORK ONLY. WRITTEN, NOT RUN. The owner runs it with their own key (`--account` or hardware wallet; never a key in a file or the shell history).
 ///         Reads every setting from the environment so no value is hard-coded here. See ../../TESTNET-RUNBOOK.md.
-///   Required: BOND_TOKEN (an ERC-20 on the test network), SINK, FEE_RECIPIENT (use the sink if no fee).
+///   Required: BOND_TOKEN (an ERC-20 on the test network) and SINK. Optional: FEE_RECIPIENT (defaults to SINK).
 ///   Optional: IDENTITY, REPUTATION (ERC-8004 registries; leave unset for none), VALIDATION (ERC-8004 validation registry),
 ///             VRF_WRAPPER (a Chainlink VRF v2.5 wrapper on this network: deploys ChainlinkVrfSource and names it as the jury's source; fund it with native token afterwards),
 ///             RANDOM_SOURCE (any other contract that calls fulfillRandomness; used only if VRF_WRAPPER is unset), neither set = weak fallback only. FEE_BPS (default 0).
