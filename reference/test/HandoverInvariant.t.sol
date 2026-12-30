@@ -8,7 +8,7 @@ import {IAgentSale} from "../src/IAgentHandover.sol";
 import {MockToken} from "./Mocks.sol";
 import {MockNFT, MockIdentity, MockBinding} from "./AgentMocks.sol";
 
-contract MockMarket { mapping(uint256 => uint256) public openJobsOf; function setOpen(uint256 a, uint256 n) external { openJobsOf[a] = n; } }
+contract MockMarket { mapping(uint256 => uint256) public openJobsOf; mapping(uint256 => uint256) public detachedCountOf; function setOpen(uint256 a, uint256 n) external { openJobsOf[a] = n; } }
 
 /// @dev Random sequences of: direct NFT transfers, approvals, listings, cancels, grants, revokes, syncs, agent edits, market job counts, buys with fresh or stale snapshots,
 ///      warps, a blocklisted seller and a fee-on-transfer token. Ghost state mirrors what MUST be true; violations are recorded and asserted by the invariant contract.

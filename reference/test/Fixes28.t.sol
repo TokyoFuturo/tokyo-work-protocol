@@ -145,9 +145,9 @@ contract Fixes28CoreTest is CreateHelper {
     }
     function test_a_huge_sub_job_reward_is_bad_terms_not_a_panic() public {
         vm.prank(poster); bytes32 id = m.post(_t(address(0))); vm.prank(worker); m.accept(id, 0);
-        I.Terms memory ok = _t(address(0)); ok.reward = 10e6;
+        I.Terms memory ok = _t(address(0)); ok.reward = 10e6; ok.deadline = uint64(block.timestamp + 1 days); ok.reviewWindow = 1 hours;
         vm.prank(worker); m.postSub(id, ok);                                                                   // something is already committed, so an addition can overflow
-        I.Terms memory s = _t(address(0)); s.reward = type(uint256).max;
+        I.Terms memory s = _t(address(0)); s.reward = type(uint256).max; s.deadline = uint64(block.timestamp + 1 days); s.reviewWindow = 1 hours;
         vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(id, s);
     }
 
@@ -288,16 +288,19 @@ contract Fixes28SplitTest is Test {
     }
     function test_acceptAt_and_annotate_work_through_the_team() public {
         vm.prank(poster); bytes32 id = m.post(_terms(address(tok)));
+        vm.prank(v1); vm.expectRevert(SplitWorker.NotAllJoined.selector); sw.acceptAt(id, 0, R);          // v0.7.1: v2 is listed and has not joined, so the team cannot accept yet
+        vm.prank(v2); vm.expectRevert(SplitWorker.NotMember.selector); sw.annotate(id, 2, "x");         // v2 has not joined
+        vm.prank(v2); sw.join();
         vm.prank(v1); vm.expectRevert(I.RewardBelowMinimum.selector); sw.acceptAt(id, 0, R + 1);       // the poster could have lowered the reward: the team can refuse
         vm.prank(v1); sw.acceptAt(id, 0, R);
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Active)); assertEq(m.getJob(id).worker, address(sw));
         vm.prank(v1); sw.deliver(id, keccak256("w"));
         vm.prank(v1); sw.annotate(id, 2, "ipfs://work");                                                // a team can point at its own delivery
-        vm.prank(v2); vm.expectRevert(SplitWorker.NotMember.selector); sw.annotate(id, 2, "x");         // v2 has not joined
     }
     function test_a_bond_token_that_says_true_and_moves_nothing_is_refused() public {
         SelectiveLiarToken lt = new SelectiveLiarToken(); lt.mint(poster, 1e12); vm.prank(poster); lt.approve(address(m), type(uint256).max);
         vm.prank(poster); bytes32 id = m.post(_terms(address(lt)));
+        vm.prank(v2); sw.join();
         lt.setLie(v1, true); vm.prank(v1); lt.approve(address(sw), type(uint256).max);
         vm.prank(v1); vm.expectRevert(SplitWorker.Failed.selector); sw.accept(id, 0);
     }

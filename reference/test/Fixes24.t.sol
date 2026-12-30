@@ -66,8 +66,8 @@ contract Fixes24Test is Test {
         _fund(tok, x);
         vm.prank(poster); bytes32 id = x.post(_t(address(tok), R, 0, address(0), 0));
         reg.setOwner(5, address(0xAAAA));
-        vm.prank(worker); x.accept(id, 5);                                            // the control contract says "operator": accepted, no decode revert on its malformed controllerOf reply
-        assertEq(uint8(x.statusOf(id)), uint8(I.Status.Active));
+        vm.prank(worker); vm.expectRevert(I.SelfDeal.selector); x.accept(id, 5);      // this control contract says "operator" for everyone, the poster included: v0.7.1 refuses it as a self-deal, still no decode revert on its malformed controllerOf reply
+        assertEq(uint8(x.statusOf(id)), uint8(I.Status.Open));
         vm.prank(poster); bytes32 id2 = x.post(_t(address(tok), R, 0, address(0), 0));
         TokyoWork y = new TokyoWork(0, address(0), address(1), address(0), address(reg), address(new NoControl()));   // a control contract that answers nothing useful
         _fund(tok, y);

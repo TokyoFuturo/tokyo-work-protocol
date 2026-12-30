@@ -44,7 +44,7 @@ contract ReviewJury is CreateHelper {
         vm.prank(worker); jury.appeal(id);                                   // appellant pays 50
         vm.warp(t0 + 67 hours - 1);                                          // left = 5h + 1 = roundBudget
         jury.startWeakDraw(id); vm.roll(vm.getBlockNumber() + 1);
-        vm.warp(vm.getBlockTimestamp() + 2);                                        // left < weak+commit+reveal
+        vm.warp(vm.getBlockTimestamp() + 1 hours + 2);                              // left < commit+reveal: a weak pin could no longer be followed by a full commit and reveal (v0.7.1: V7-B1)
         jury.closeStuckCase(id);                                             // bond credited once, round-1 outcome applied
         assertEq(jury.credit(worker), APPEAL);
         vm.roll(vm.getBlockNumber() + 6); vm.expectRevert(JuryArbiter.BadPhase.selector); jury.pinWeakDraw(id);   // a closed case cannot be pinned

@@ -37,7 +37,7 @@ contract SilenceBpsTest is Test {
         uint256 p0 = tok.balanceOf(poster); uint256 w0 = tok.balanceOf(worker);
         bytes32 id = _delivered(6000);
         vm.warp(block.timestamp + 72 hours);
-        m.claimAfterSilence(id);
+        vm.prank(worker); m.claimAfterSilence(id);   // v0.7.1: below 10000 bps the worker alone may claim for the first grace period
         assertEq(tok.balanceOf(worker) - w0, 600e6, "worker: 60% of the reward, bond back");   // reward share 600 + bond 100 back, bond was locked: net +600
         assertEq(p0 - tok.balanceOf(poster), 600e6, "poster paid 600 net, 400 came back");
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Rejected), "a partial payment is not Paid");
@@ -50,7 +50,7 @@ contract SilenceBpsTest is Test {
         uint256 w0 = tok.balanceOf(worker);
         bytes32 id = _delivered(10_000);
         vm.warp(block.timestamp + 72 hours);
-        m.claimAfterSilence(id);
+        vm.prank(worker); m.claimAfterSilence(id);   // v0.7.1: below 10000 bps the worker alone may claim for the first grace period
         assertEq(tok.balanceOf(worker) - w0, 1000e6);
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Paid));
         assertEq(m.workerBpsOf(id), 10_000);
@@ -85,7 +85,7 @@ contract SilenceBpsTest is Test {
         uint16 s = uint16(bound(raw, 5000, 10_000));
         bytes32 id = _delivered(s);
         vm.warp(block.timestamp + 72 hours);
-        m.claimAfterSilence(id);
+        vm.prank(worker); m.claimAfterSilence(id);   // v0.7.1: below 10000 bps the worker alone may claim for the first grace period
         assertEq(tok.balanceOf(address(m)), 0, "nothing stays in the market");
         assertEq(m.workerBpsOf(id), s);
     }
@@ -109,7 +109,7 @@ contract SilenceBpsTest is Test {
         JobStats st = new JobStats();
         bytes32 id = _delivered(6000);
         vm.warp(block.timestamp + 72 hours);
-        m.claimAfterSilence(id);
+        vm.prank(worker); m.claimAfterSilence(id);   // v0.7.1: below 10000 bps the worker alone may claim for the first grace period
         st.record(m, id);
         JobStats.Stats memory x = st.statsOf(address(m), worker);
         assertEq(x.silence, 1, "counted as silence");

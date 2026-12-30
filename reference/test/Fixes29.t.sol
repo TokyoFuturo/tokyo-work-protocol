@@ -57,7 +57,7 @@ contract Fixes29CoreTest is Test {
     function test_sub_budget_released_after_full_refund() public {
         vm.prank(poster); bytes32 p = m.post(_t(address(0), R, 0));
         vm.prank(worker); m.accept(p, 0);
-        I.Terms memory t = _t(address(0), R / 2, 0);
+        I.Terms memory t = _t(address(0), R / 2, 0); t.deadline = uint64(block.timestamp + 1 days); t.reviewWindow = 1 hours;
         vm.prank(worker); bytes32 s = m.postSub(p, t);
         vm.prank(helper); m.accept(s, 0);
         vm.prank(helper); m.deliver(s, keccak256("x"));
@@ -196,7 +196,7 @@ contract Fixes29SaleTest is HandoverBase {
         vm.warp(vm.getBlockTimestamp() + 31 days);
         vm.expectEmit(true, true, false, true); emit ReputationWritten(bad, AG, true);
         w2.expire(bad);                                                                    // abandoned: the mark is written all the same
-        assertEq(rep.writes(), 1); assertEq(rep.agent(), AG); assertEq(rep.value(), -1);
+        assertEq(rep.writes(), 1); assertEq(rep.agent(), AG); assertEq(rep.value(), -100);
         assertEq(w2.openJobsOf(AG), 1);                                                    // the other job is still counted
     }
 }

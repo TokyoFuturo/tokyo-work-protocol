@@ -48,14 +48,15 @@ contract MockRegistry {
     struct F { uint256 agentId; int128 value; string tag2; bytes32 h; }
     F[] public log; mapping(uint256 => address) public ownerOf; mapping(uint256 => address) public getAgentWallet;
     uint8 public mode;   // 0 ok, 1 revert, 2 burn gas
+    uint8 public lastDec;
     function setMode(uint8 m) external { mode = m; }
     function setOwner(uint256 id, address o) external { ownerOf[id] = o; }
     function setWallet(uint256 id, address o) external { getAgentWallet[id] = o; }
     function n() external view returns (uint256) { return log.length; }
-    function giveFeedback(uint256 id, int128 v, uint8, string calldata, string calldata t2, string calldata, string calldata, bytes32 h) external {
+    function giveFeedback(uint256 id, int128 v, uint8 d, string calldata, string calldata t2, string calldata, string calldata, bytes32 h) external {
         if (mode == 1) revert("no");
         if (mode == 2) { while (true) {} }
-        log.push(F(id, v, t2, h));
+        lastDec = d; log.push(F(id, v, t2, h));
     }
 }
 
@@ -63,11 +64,12 @@ contract MockTender {
     enum Phase { None, Commit, Reveal, Awarded, Void }
     struct TenderTerms { bytes32 targetRef; address mechanism; uint256 reserve; uint256 units; uint64 commitDeadline; uint64 revealDeadline; uint256 bond; address bondAsset; address slashRecipient; uint256 maxBidders; bytes4 integrationProfile; bytes32 contentHash; }
     struct Award { address winner; uint256 price; }
-    address public req; Phase public ph; bytes32 public ref; Award[] public aw;
+    address public req; Phase public ph; bytes32 public ref; bytes32 public content; Award[] public aw;
+    function setContent(bytes32 c) external { content = c; }
     function set(address r, Phase p, bytes32 t, address w, uint256 price) external { req = r; ph = p; ref = t; delete aw; aw.push(Award(w, price)); }
     function requesterOf(bytes32) external view returns (address) { return req; }
     function phaseOf(bytes32) external view returns (Phase) { return ph; }
-    function termsOf(bytes32) external view returns (TenderTerms memory t) { t.targetRef = ref; }
+    function termsOf(bytes32) external view returns (TenderTerms memory t) { t.targetRef = ref; t.contentHash = content; }
     function awardOf(bytes32) external view returns (Award[] memory) { return aw; }
 }
 

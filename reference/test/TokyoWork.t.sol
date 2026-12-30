@@ -360,7 +360,7 @@ contract TokyoWorkTest is Test {
     function test_sealed_bid_award_binds_job_and_returns_surplus() public {
         bytes32 id = _post(arb);
         MockTender td = new MockTender();
-        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 800e6);
+        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 800e6); td.setContent(m.getJob(id).terms.contentHash);
         uint256 p0 = tok.balanceOf(poster);
         vm.prank(poster); m.reserveFromTender(id, address(td), bytes32(uint256(1)));
         assertEq(tok.balanceOf(poster), p0 + 200e6);
@@ -378,7 +378,7 @@ contract TokyoWorkTest is Test {
         vm.prank(poster); vm.expectRevert(I.BadTerms.selector); m.reserveFromTender(id, address(td), 0);
         td.set(address(0x5), MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 800e6);
         vm.prank(poster); vm.expectRevert(I.BadTerms.selector); m.reserveFromTender(id, address(td), 0);
-        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, R + 1);   // price above reward
+        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, R + 1); td.setContent(m.getJob(id).terms.contentHash);   // price above reward
         vm.prank(poster); vm.expectRevert(I.BadTerms.selector); m.reserveFromTender(id, address(td), 0);
         vm.prank(worker); vm.expectRevert(I.NotPoster.selector); m.reserveFromTender(id, address(td), 0);   // only the poster picks the tender
     }
@@ -387,7 +387,7 @@ contract TokyoWorkTest is Test {
     function test_sub_job_rules() public {
         bytes32 parent = _active(arb);
         _fund(worker, address(tok));
-        I.Terms memory c = _terms(address(tok), arb); c.reward = 400e6; c.bond = 0; c.deadline = uint64(block.timestamp + 2 days);
+        I.Terms memory c = _terms(address(tok), arb); c.reward = 400e6; c.bond = 0; c.deadline = uint64(block.timestamp + 2 days); c.reviewWindow = 1 days;
         vm.prank(poster); vm.expectRevert(I.BadStatus.selector); m.postSub(parent, c);          // only the parent's worker
         vm.prank(worker); bytes32 child = m.postSub(parent, c);
         assertEq(m.getJob(child).poster, worker); assertEq(m.getJob(child).terms.parent, parent);
@@ -419,7 +419,7 @@ contract TokyoWorkTest is Test {
         vm.prank(poster); m.approve(id);
         assertEq(reg.n(), 1);
         (uint256 aid, int128 v,, bytes32 h) = reg.log(0);
-        assertEq(aid, 7); assertEq(v, 1); assertEq(h, H);
+        assertEq(aid, 7); assertEq(v, 100); assertEq(h, bytes32(0));
     }
 
     function test_agent_wallet_binding_also_accepted() public {
@@ -442,7 +442,7 @@ contract TokyoWorkTest is Test {
     function test_abandonment_writes_negative_feedback() public {
         reg.setOwner(7, worker); bytes32 id = _post(arb); vm.prank(worker); m.accept(id, 7);
         vm.warp(block.timestamp + 3 days + 1); m.expire(id);
-        (, int128 v,,) = reg.log(0); assertEq(v, -1);
+        (, int128 v,,) = reg.log(0); assertEq(v, -100);
     }
 
     function test_rejection_standing_with_zero_share_writes_unpaid_even_though_bond_returns() public {
@@ -451,7 +451,7 @@ contract TokyoWorkTest is Test {
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(worker); m.accept(id, 7); vm.prank(worker); m.deliver(id, H); vm.prank(poster); m.reject(id, WHY);
         vm.warp(block.timestamp + 48 hours); m.settleRejection(id);
-        assertEq(reg.n(), 1); (, int128 v,,) = reg.log(0); assertEq(v, -1);
+        assertEq(reg.n(), 1); (, int128 v,,) = reg.log(0); assertEq(v, -100);
     }
 
     function test_partial_payment_writes_no_feedback() public {

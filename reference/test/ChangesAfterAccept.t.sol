@@ -69,7 +69,7 @@ contract ChangesAfterAcceptTest is Test {
         assertEq(tok.balanceOf(worker), w0, "worker gets nothing back");
         assertEq(tok.balanceOf(sink), B / 2, "half the bond to the sink");
         (int128 v, string memory tag) = _lastFeedback();
-        assertEq(v, -1); assertEq(tag, "unpaid");
+        assertEq(v, -100); assertEq(tag, "unpaid");
     }
 
     /// The fast agreed way out is a placeholder delivery that the poster rejects. With no arbiter and rejectBps = 0
@@ -83,7 +83,7 @@ contract ChangesAfterAcceptTest is Test {
         m.settleRejection(id);
         assertEq(uint8(m.statusOf(id)), uint8(I.Status.Rejected));
         (int128 v, string memory tag) = _lastFeedback();
-        assertEq(v, -1); assertEq(tag, "unpaid");
+        assertEq(v, -100); assertEq(tag, "unpaid");
     }
 
     /// A price increase does have a path: a second job reserved for the same worker. Only decreases, scope and deadline

@@ -184,7 +184,7 @@ contract Fixes27Test is Test {
         address a = address(0xA1A);
         nt.mint(poster, 1e12); nt.mint(a, 1e12);
         vm.prank(poster); nt.approve(address(m), type(uint256).max);
-        SplitWorker team = _team(); vm.prank(a); team.join();
+        SplitWorker team = _team(); vm.prank(a); team.join(); vm.prank(address(0xB1B)); team.join();   // v0.7.1: every listed member joins before the team accepts
         I.Terms memory t = I.Terms({token: address(nt), reward: R, bond: 10e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
             rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);

@@ -31,7 +31,7 @@ contract Erc8183ReadAdapterTest is Test {
         assertEq(j0.id, 0); assertEq(j1.id, 1);
         assertEq(j0.client, poster); assertEq(j0.evaluator, poster); assertEq(j0.provider, address(0));
         assertEq(j1.provider, w, "a reserved worker is the provider while the job is Open");
-        assertEq(j0.budget, R); assertEq(j0.expiredAt, block.timestamp + 3 days); assertEq(uint8(j0.status), uint8(A.JobStatus.Open));
+        assertEq(j0.budget, R); assertEq(j0.expiredAt, block.timestamp + 3 days + 1); assertEq(uint8(j0.status), uint8(A.JobStatus.Open));
         assertEq(bytes(j0.description).length, 66);
         assertEq(j0.description, vm.toString(keccak256("spec")));
         assertEq(j0.hook, address(0));

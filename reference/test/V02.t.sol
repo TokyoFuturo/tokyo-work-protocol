@@ -287,7 +287,8 @@ contract V02HandoverTest is HandoverBase {
         address[3] memory who = [alice, bob, carol]; for (uint256 i; i < 3; i++) { vm.prank(who[i]); tok.approve(address(mk), type(uint256).max); }
         I.Terms memory t = I.Terms({token: address(tok), reward: 100e6, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
             rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
-        vm.prank(alice); bytes32 j1 = mk.post(t); vm.prank(alice); bytes32 j2 = mk.post(t); vm.prank(alice); bytes32 j3 = mk.post(t); vm.prank(alice); bytes32 j4 = mk.post(t);
+        address pst = address(0xD0D0); tok.mint(pst, 1e12); vm.prank(pst); tok.approve(address(mk), type(uint256).max);   // v0.7.1: the poster must not be an address of the agent it hires
+        vm.prank(pst); bytes32 j1 = mk.post(t); vm.prank(pst); bytes32 j2 = mk.post(t); vm.prank(pst); bytes32 j3 = mk.post(t); vm.prank(pst); bytes32 j4 = mk.post(t);
         vm.prank(carol); vm.expectRevert(I.BadAgent.selector); mk.accept(j1, AG);                       // a stranger cannot
         vm.prank(bob); mk.accept(j1, AG);                                                                // the controller can
         assertEq(mk.openJobsOf(AG), 1);
