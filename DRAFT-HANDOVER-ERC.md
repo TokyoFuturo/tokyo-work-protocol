@@ -55,16 +55,16 @@ The controller MAY grant an operator for a `scope` (`bytes32`, application-defin
 
 - `who = keccak256(abi.encode(chainid, sale, agentId, nft, tokenId, controller, agentTokenOwner, bindingHash))`: the sale contract, the control token's contract and id (zero for an unsupported agent), the controller (zero if unreadable), the current owner of the ERC-8004 token, and `bindingHash`, the ERC-8217 singleton's `bindingHashOf(agentId)` (zero if there is no singleton, the agent is unbound or the call fails), so a buyer also pins the exact registration and not only the token it resolves to.
 - `state = keccak256(abi.encode(epoch, operatorChanges, agentWallet, uriHash, metaHash))`: `agentWallet` is the ERC-8004 `getAgentWallet` (zero if the call fails); `uriHash = keccak256(returndata of tokenURI(agentId))`; `metaHash` starts at `0x00` and, for each listed key in order, becomes `keccak256(abi.encode(metaHash, key, keccak256(returndata of getMetadata(agentId, key))))`. A `tokenURI` or `getMetadata` call that fails MUST make the function revert (`BadListing`): a value that cannot be read cannot be vouched for. Metadata keys the buyer did not list are not covered.
-- `work = keccak256(abi.encode(markets, open))`, where `open[i]` is `openJobsOf(agentId)` of `markets[i]`. A market that cannot answer MUST make the call revert (`OpenJobs` or `BadListing`): an unanswered market is not vouched for.
+- `work = keccak256(abi.encode(markets, open, detached))`, where `open[i]` is `openJobsOf(agentId)` and `detached[i]` is `detachedCountOf(agentId)` of `markets[i]`. `detachedCountOf` is a count that only goes up: every time the market moves a job off the agent (`detachAgent`) it adds one. It is in the snapshot because a job can leave the open count after the buyer looked (for example when an operator grant has run out and the seller detaches the job), and the open count alone would then look unchanged. A market that cannot answer either call MUST make the call revert (`OpenJobs` or `BadListing`): an unanswered market is not vouched for.
 - `listing = keccak256(abi.encode(seller, token, price, expiresAt, onlyBuyer))` of the live listing (all zero if none).
 
 **Test vector.** Inputs: chain id 4663, sale `0x1111…1111`, agent id 7, control token `0x2222…2222` id 99, controller `0x3333…3333`, ERC-8004 token owner `0x4444…4444`, `bindingHash` `0x00…ab`, epoch 2, operator changes 3, agent wallet `0x4444…4444`; `tokenURI` returns the ABI-encoded string `"ipfs://good"`; one listed key `"k"` whose `getMetadata` returns the ABI-encoded bytes `0xdeadbeef`; markets `[0x1111…1111, 0x2222…2222]` reporting 0 and 1 open jobs; listing (seller `0x3333…3333`, token `0x2222…2222`, price 1000000, expiry timestamp 1800086400, no `onlyBuyer`). Results (computed with `cast`, not with the reference code):
 
 - `who = 0x6dcf85fcb29c2e1d37f7324ffd4fadf5f2483445a7ef1acf948bcacde13da4d4`
 - `state = 0x3d405c89dbb5ec2c712a50779b195527809f430e38709574352a116f7dcf36f9`
-- `work = 0x523c25f3c2e2bddbedc3b1f0d1e4791ab725fe7546ddf559fb9427b787399814`
+- `work = 0xf0e96f39232bb2c4b79653a9ac9b9d34c03fda20c820e59a1133b9ed02d2043d` (with `detached = [2, 0]`)
 - `listing = 0x807d9c4091b896e03122529406b298c7834027480acbe0f071dd2a71e1d8690f`
-- `snapshot = 0x84cf6cd5bcfcc40cd9c7d54069d47b030d39cd45211ffe0f59b31e863374ac0e`
+- `snapshot = 0x2e929af8b33d7ec3e83b7966bae6db1635b0517292dba499e53c066389a3f3a4`
 
 The reference repeats this in `test/SnapshotVectors.t.sol`.
 
@@ -76,7 +76,7 @@ The reference repeats this in `test/SnapshotVectors.t.sol`.
 
 ### 5. Work markets
 
-A work market that wants its jobs to block a sale MUST implement `openJobsOf(uint256 agentId) returns (uint256)` ([ERC-165](./eip-165.md) id of `ITokyoWorkAgentJobs` in the reference), returning the number of jobs accepted with that agent id and not yet in a terminal status. The count MUST be kept by the market itself, with no external call, so that a hostile contract cannot make it fail. The reference work market (the Tokyo Work Protocol draft) does this, and uses the control registry the other way too: with `agentControl()` set, the controller or an operator granted the scope `keccak256("twp.accept")` may accept jobs as that agent, and a sale then voids that grant.
+A work market that wants its jobs to block a sale MUST implement `detachedCountOf(uint256 agentId) returns (uint256)` (a count that never goes down, see the snapshot) and `openJobsOf(uint256 agentId) returns (uint256)` ([ERC-165](./eip-165.md) id of `ITokyoWorkAgentJobs` in the reference), returning the number of jobs accepted with that agent id and not yet in a terminal status. The count MUST be kept by the market itself, with no external call, so that a hostile contract cannot make it fail. The reference work market (the Tokyo Work Protocol draft) does this, and uses the control registry the other way too: with `agentControl()` set, the controller or an operator granted the scope `keccak256("twp.accept")` may accept jobs as that agent, and a sale then voids that grant.
 
 ### 6. Events
 `ControlChanged`, `OperatorGranted`, `OperatorRevoked`, `Listed`, `ListingCancelled`, `AgentSold(agentId, seller, buyer, token, price, epochBefore, epochAfter, snapshot)`, `Credited(agentId, token, to, amount)`, `Withdrawn`. `AgentSold` is the public handover record.

@@ -25,3 +25,11 @@ Total for the 27 Dec re-run: 47 distinct mutants run, 44 killed, 3 survived (all
 Seven one-line errors in the new code, each against the full non-invariant suite: dropping the floor check, dropping the ceiling check, moving either bound by one (`<=`, `>=`), paying `10_000` on silence instead of the named share, lowering `MIN_SILENCE_BPS` to 4 000, and writing the wrong value into the `JobTerms` event. **All 7 killed.** Two more on `JobStats` (a partial silence payment counted as a split, or everything counted as silence): both killed.
 
 Total for v0.7: 56 distinct mutants run, 53 killed, 3 survived (all equivalent or error-type only), none unexplained.
+
+
+## Round 2 code (30 Dec 2026): the ten v0.7.1 fixes
+
+19 one-line errors were injected into the new code (constructor check, silence rounding and grace, helper-job deadline and poster rule, self-hire checks, `_send` accounting, unreadable-balance rule, detach count, sale snapshot, jury pin guards), each run against the full non-invariant suite with `forge test --force`.
+
+- First pass: 12 killed, 7 survived. Tests were added for each reachable survivor (fee recipient alone equal to the market, a remainder of one in the round-up, the 3-day cap on the stranger's wait, the arbiter's agent, a token that takes more than asked, an unreadable balance at payout).
+- Second pass on those 7: **6 killed**. **1 survives and is equivalent:** dropping the zero-block-hash check in `JuryArbiter.pinWeakDraw`. The expiry check just above it (`block.number > target + WEAK_EXPIRY`, 200 blocks) already refuses every late pin, so the zero-hash check is a second guard that matters only if `WEAK_EXPIRY` is ever set above 256.

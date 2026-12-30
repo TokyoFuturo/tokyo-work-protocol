@@ -1,6 +1,6 @@
-# Status and scope (v0.7, 28 Dec 2026)
+# Status and scope (v0.7.1, 30 Dec 2026; v0.7 was 28 Dec 2026)
 
-**Checks:** 402 Foundry tests pass (3 more are fork tests that need a read-only RPC URL and are skipped without one). A one-line mutation check of the code added in v0.7 is in `MUTATION-V07.md` (53 of 56 mutants killed; the 3 survivors are equivalent or error-type only). The whole stack is deployed and exercised on a test network: see `TESTNET-RUNBOOK.md`. Companion events, errors and functions are in `APPENDIX-COMPANION-ABI.md`.
+**Checks:** 641 Foundry tests pass (v0.7.1, including the round 2 fixes R2-1 to R2-19, listed in `CHANGES-V0.7.1.md`, described in `DRAFT-ERC.md` and `DRAFT-HANDOVER-ERC.md`) (4 more are fork tests that need a read-only RPC URL and are skipped without one). A one-line mutation check of the code added in v0.7 is in `MUTATION-V07.md` (53 of 56 mutants killed; the 3 survivors are equivalent or error-type only; the round 2 code: 18 of 19 killed, 1 equivalent). The whole stack is deployed and exercised on a test network: see `TESTNET-RUNBOOK.md`. Companion events, errors and functions are in `APPENDIX-COMPANION-ABI.md`.
 
 ## What is built and checked
 - A work-escrow interface (`ITokyoWork`) with a reference implementation (`TokyoWork`): no admin, no owner, no pause, no upgrade; every status has an exit that anyone can call.
@@ -13,6 +13,13 @@
 - A **proposed standard**, open for review, CC0. Not audited. Reviewed so far by our own tests, AI reviewers, and outside readers (forum posts, a pull request, and a small paid report round); what they found is listed below and credited.
 - Reference code. Deployed on the Robinhood Chain TEST network (chain 46630) on 29 Dec 2026 and exercised end to end there; nothing is deployed to any main network. Addresses and results: `TESTNET-RUNBOOK.md`.
 - It builds on ERC-8004, ERC-8217 and ERC-8469 (Drafts by other authors) and sits beside ERC-8183, ERC-8195 and ERC-8194.
+
+## Changes in v0.7.1 (30 Dec 2026)
+The full list is in `CHANGES-V0.7.1.md` (R2-1 to R2-19 and the first three below). The first three came from one outside reviewer:
+From an outside reviewer (30 Dec), each reproduced and fixed with a test:
+- **Validator escape could be squatted shut (`ValidationArbiter.pinSalt`).** A plain slot filed for the bound validator under a different agent id could never rule and also blocked `pinSalt`, so a disputed job ran to the lapse rule. A slot now blocks `pinSalt` only if it could actually rule for the job: it is not held by the bound validator, or it names another agent id, or it was answered before delivery. A pinned salt may be replaced once if its own slot is unusable in the same way. A request of the bound validator that can still rule, including one still pending, keeps blocking. Checked on a read-only fork of the ERC-8004 validation registry deployed on Base (`reference/test/ForkH1.t.sol`, skipped without `FORK_URL`); not yet checked on other chains.
+- **Appeal draw closed too early (`JuryArbiter.closeStuckCase`).** In a weak-draw round the case counts as stuck only when less time is left than a commit plus a reveal window; a weak pin needs a few blocks, not another weak window.
+- **Unjoined team member (`SplitWorker`).** `accept`, `acceptAt` and `acceptWithAdmission` revert `NotAllJoined` until every listed member has called `join`, so everyone who is paid a share is a member and the panel and jury conflict exclusions see them. New view `joinedCount`.
 
 ## What changed in v0.7
 **From outside readers (credit):**
@@ -31,4 +38,4 @@
 Fee on payout only (cannot be detected); selective non-reveal (priced by `missedSlash`); equivocation proven after a round settles cannot change that round (the appeal window is the remedy); a sybil flood after round 1 can still make an appeal draw fail (the stuck-case close returns the bond and the first outcome stands); one control NFT can control several agents (documented); no way to take native token back out of the VRF source; no `postSub` for a team contract. Not built: a sale page that lists detached jobs; write path for an ERC-8183 adapter; ERC-7579/7710 hooks; royalty pass-through in the sale; other binding standards.
 
 ## Next
-Outside review of v0.7, then a decision on submitting to the ERC repository.
+Further outside reports are welcome on the v0.7.1 tag; then a decision on submitting to the ERC repository.

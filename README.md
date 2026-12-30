@@ -1,10 +1,10 @@
 # Tokyo Work Protocol (TWP) and Agent Handover (TAH): proposed standards, open for review
 
-CC0. Author: Tokyo Futuro (@TokyoFuturo). Drafts, reference contracts, tests and client tools for a work-escrow standard and a layer for NFT-controlled agents. v0.7, 28 Dec 2026.
+CC0. Author: Tokyo Futuro (@TokyoFuturo). Drafts, reference contracts, tests and client tools for a work-escrow standard and a layer for NFT-controlled agents. v0.7.1, 30 Dec 2026 (v0.7 was 28 Dec 2026; see "Changes in v0.7.1" in `STATUS.md`).
 
 **What TWP guarantees (each backed by tests in `reference/test/`):** no admin, owner, pause or upgrade in the core; reasoned rejection; a worker bond; every job status has an exit that anyone can call when its time comes; payouts that a token refuses become credits instead of blocking; an optional arbiter, external to the core (a panel, an ERC-8004 validator, or the new commit-reveal jury).
 
-**Checked:** 402 Foundry tests pass (400 with the command below, which skips the slow deep-invariant suite; 3 more are fork tests that need a read-only RPC); the stack is deployed and exercised on a test network (`TESTNET-RUNBOOK.md`); a fork test runs the market against the real ERC-8004 registries on Base; a TypeScript client builds unsigned transactions and is tested on a local anvil. Proposed standard, not formally audited; outside readers' findings are credited in `STATUS.md`.
+**Checked:** 408 Foundry tests pass (406 with the command below, which skips the slow deep-invariant suite; 3 more are fork tests that need a read-only RPC); the stack is deployed and exercised on a test network (`TESTNET-RUNBOOK.md`); a fork test runs the market against the real ERC-8004 registries on Base; a TypeScript client builds unsigned transactions and is tested on a local anvil. Proposed standard, not formally audited; outside readers' findings are credited in `STATUS.md`.
 
 | File | What it is |
 |---|---|
@@ -17,10 +17,12 @@ CC0. Author: Tokyo Futuro (@TokyoFuturo). Drafts, reference contracts, tests and
 | `TESTNET-RUNBOOK.md` | How to deploy to a test network, and the record of the Robinhood Chain testnet deployment and tests. |
 | `MUTATION-V05.md` | Mutation check of the arbiter contracts and what survived. |
 | `MUTATION-V07.md` | One-line mutation check of the code added in v0.7. |
+| `MUTATION-R2B.md` | Mutation check of the v0.7.1 code (32 one-line errors). |
+| `CHANGES-V0.7.1.md` | Every change since v0.7, with the two that alter a deployment. |
 | `APPENDIX-COMPANION-ABI.md` | Every event, error and function of the companion contracts, with name collisions. |
 
 ```bash
-cd reference && forge install foundry-rs/forge-std --no-git && forge test --no-match-contract DeepInvariant
+cd reference && forge install foundry-rs/forge-std@v1.16.2 --no-git && forge test --no-match-contract DeepInvariant
 ```
 
-The client needs the compiled contracts first: `forge build` in `reference/`, then in `client/` run `npm install`, `npm run gen-abi` and `npm test` (local anvil required).
+The client needs the compiled contracts first: `forge build` in `reference/`, then in `client/` run `npm install`, `npm run gen-abi` and `npm test` (a local anvil is required: start `anvil --port 8599` first, the client tests use that port). A first build takes a few minutes because the contracts compile through the IR pipeline (`forge build` alone took about two minutes on a small machine in an outside run).

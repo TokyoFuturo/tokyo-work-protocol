@@ -33,6 +33,7 @@ A selector is `bytes4(keccak256("Name()"))`; for these there are no parameters, 
 | Error | Raised by | Meaning differs? |
 |---|---|---|
 | `WindowTooShort()` | JuryArbiter, ValidationArbiter | Yes. Jury: the job's remaining ruling window cannot fit the whole case. Validation: the job's `rulingWindow` is under 2 hours. |
+| `NotAllJoined()` | SplitWorker | A team accept while a listed member has not joined. |
 | `NotMember()` | PanelArbiter, SplitWorker | Yes. Panel: caller is not a panel member. Split: caller is not listed or has not joined (also raised when a rescue address lacks full approval). |
 | `NotPoster()` | ValidationArbiter, core market | Same idea: caller is not the job's poster. |
 | `BadStatus()` | ValidationArbiter, core market | Same idea: job is not in the status the call needs. |
@@ -164,7 +165,7 @@ State-changing (18):
 | `settleRound(bytes32 id)` | Close a round: slash non-revealers, take the median, pay or credit the pot. |
 | `appeal(bytes32 id)` | Appeal once to a fresh panel; pays the appeal bond. Moves money in. |
 | `finalize(bytes32 id)` | Apply the ruling by calling `market.resolve`. Moves money (inside the market). |
-| `closeStuckCase(bytes32 id)` | Close a case whose next panel can no longer fit; refunds the opener or appellant; may resolve with the round-1 result. |
+| `closeStuckCase(bytes32 id)` | Close a case whose next panel can no longer fit (a weak draw in progress counts as stuck only when less time is left than a commit plus a reveal window); refunds the opener or appellant; may resolve with the round-1 result. |
 | `reportEquivocation(bytes32 id, uint8 round, address juror, bytes32 c1, bytes sig1, bytes32 c2, bytes sig2)` | Prove a juror signed two commitments; cuts their whole stake. |
 
 Also: `constructor(ITokyoWork market_, Config c)`. Extra interface in the file: `IRandomnessSource.requestRandomness(uint256 salt) returns (uint256 requestId)`.
@@ -244,11 +245,11 @@ Arbiter that rules a disputed job by an on-chain validation result for the job's
 | `BadResponse()` | Response above 100. | no |
 | `LapseTooLow()` | The job's `rulingLapseBps` is below 5000, so a silent validator would favour the poster too much. | no |
 | `NotParty()` | `pinSalt` called by someone other than the job's poster or worker. | no |
-| `AlreadyPinned()` | `pinSalt` on a job that already has a pinned salt. | no |
+| `AlreadyPinned()` | `pinSalt` on a job whose pinned salt still has a usable request. | no |
 | `NotPinned()` | `ruleSalted` on a job with no pinned salt. | no |
 | `WrongSalt()` | `ruleSalted` with a salt other than the pinned one. | no |
 | `SaltAlreadyPinned()` | `rule` (the plain request) on a job that has a pinned salt: only the pinned request counts. | no |
-| `NotBlocked()` | `pinSalt` when the plain receipt slot is free or already the bound validator's own: no salt is needed. | no |
+| `NotBlocked()` | `pinSalt` when the plain receipt slot is free, or is the bound validator's own request that can still rule for this job (right agent id, not answered before delivery, including a pending one): no salt is needed. | no |
 
 ### Functions
 
@@ -270,7 +271,7 @@ State-changing (4):
 |---|---|
 | `bind(bytes32 id, address validator)` | Poster binds one validator while the job is Open. |
 | `rule(bytes32 id)` | Anyone applies the validator's result for the plain request (`receiptOf(id)`). Reverts `SaltAlreadyPinned` once a salt is pinned. |
-| `pinSalt(bytes32 id, bytes32 salt)` | Poster or worker, once per job, only while Disputed and only when someone else holds the plain receipt slot. From then on only the request under that salt counts. |
+| `pinSalt(bytes32 id, bytes32 salt)` | Poster or worker, only while Disputed and only when the plain receipt slot cannot rule for this job (held by someone else, or by the bound validator under another agent id, or answered before delivery). From then on only the request under that salt counts. A pinned salt may be replaced once if its own slot is unusable in the same way. |
 | `ruleSalted(bytes32 id, bytes32 salt)` | Anyone applies the validator's result for the pinned salt. |
 | `rule(bytes32 id)` | Anyone applies the validator's final result. Moves money (inside the market). |
 
@@ -291,10 +292,11 @@ A team contract that works a job as one worker and splits earnings by fixed shar
 | `Joined(address indexed member)` | A listed person accepts membership. | no |
 | `RescueApproved(address indexed target, address indexed member)` | A member approves an alternate address for claiming market credit. | no |
 
-### Custom errors (5)
+### Custom errors (6)
 
 | Signature | When it reverts | Money |
 |---|---|---|
+| `NotAllJoined()` | `accept`, `acceptAt` or `acceptWithAdmission` while a listed member has not called `join`. | no |
 | `NotMember()` | Caller is not listed or has not joined; also `claimCredit(token, to)` to an address not approved by all members. | no |
 | `BadShares()` | Constructor input invalid (empty, mismatched, over 32 members, zero address, duplicate, zero share, or total not 10000). | no |
 | `NothingPending()` | `distribute` with nothing new to assign, or `withdraw` with nothing owed. | no |
@@ -303,7 +305,7 @@ A team contract that works a job as one worker and splits earnings by fixed shar
 
 ### Functions
 
-Views (8):
+Views (9):
 
 | Signature | What it does |
 |---|---|
@@ -312,6 +314,7 @@ Views (8):
 | `shares(uint256) returns (uint16)` | Share in basis points by index. |
 | `isMember(address) returns (bool)` | True after the listed person joined. |
 | `isListed(address) returns (bool)` | Named at deployment. |
+| `joinedCount() returns (uint256)` | Number of listed members who have called `join`. |
 | `rescueVotes(address) returns (uint256)` | Number of members who approved a rescue address. |
 | `pending(address member, address token) returns (uint256)` | Amount a member can withdraw. |
 | `accounted(address token) returns (uint256)` | Amount already assigned to members. |

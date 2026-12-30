@@ -32,3 +32,6 @@ A map for reviewers. Each item says what is true, how we know, and where to push
 - Header fields `eip`, `created`, `discussions-to` are placeholders until the ERC repository assigns them; we do not invent a number.
 - The drafts use project names (`TokyoWork`, scope `twp.accept`). A submission would rename them.
 - Interface ids to re-check after any change: core `0xa3cc1306` (unchanged in v0.5; `JuryArbiter` is a separate contract).
+
+## Changes in v0.7.1 (draft, 30 Dec 2026)
+An outside reviewer (30 Dec) reported three issues in the companion contracts, each reproduced and fixed: the validator salt escape could be squatted shut (`pinSalt` now treats a slot that cannot rule as free, and allows one re-pin when the pinned salt's slot is unusable; a squatter can still file against a new salt, at the cost of one registry request each time, and a poster or worker can ask the validator to file first); `closeStuckCase` closed a weak appeal draw that could still finish; a listed `SplitWorker` member who had not joined was paid a share but not excluded from ruling on the team (`accept*` now requires every listed member to have joined). The core `TokyoWork` contract is unchanged.

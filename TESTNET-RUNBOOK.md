@@ -5,7 +5,7 @@ How to deploy the reference contracts to a test network, and the record of the R
 
 ## 1. Prepare
 1. A test wallet funded with test ETH from a faucet, never a wallet that holds real funds. Use `cast wallet import <name> --interactive` (it asks for the key at the prompt; nothing goes in a file or in shell history) and `--account <name>` when deploying.
-2. A test ERC-20 to use as the bond token (and to pay jobs in): any mintable token or a faucet token. Put its address in `BOND_TOKEN`.
+2. A test ERC-20 to use as the bond token (and to pay jobs in): any mintable token or a faucet token. Put its address in `BOND_TOKEN`. If your test network has no such token, deploy one first (any plain OpenZeppelin-style ERC-20 with a public `mint`, or the `MockToken` in `reference/test/Mocks.sol`), mint a few thousand units to each test wallet, and check its `decimals()` before you set rewards: the reference minimum reward is in the token's smallest unit.
 3. Optional randomness: set `VRF_WRAPPER` to a Chainlink VRF v2.5 wrapper address that exists on your test network (look it up in Chainlink's docs and check it with the read-only fork check below). The script then deploys `ChainlinkVrfSource` and names it as the jury's source; the source needs native token to pay for each draw. Leave it unset to use the weak fallback only.
 4. Optional: `IDENTITY` and `REPUTATION` (ERC-8004 registries), `VALIDATION`, `AGENT_CONTROL`, `FEE_BPS`. Check that the registries have code on your network before you pass them: `cast code <address> --rpc-url $RPC | head -c 20`. The ERC-8004 repository lists the same registry addresses on several test networks.
 
