@@ -19,6 +19,7 @@ contract SplitWorker {
     mapping(address => mapping(address => bool)) private _rescueVote; // target => member => agreed
     mapping(address => uint256) public rescueVotes;
     mapping(address => mapping(address => uint256)) public pending;   // member => token => amount
+    uint256 public joinedCount;                                       // members who have called `join`
     mapping(address => uint256) public accounted;                     // token => amount already assigned to members
 
     event Allocated(address indexed token, uint256 amount);           // an allocation to members by share, not a payout
@@ -31,6 +32,7 @@ contract SplitWorker {
     error NothingPending();
     error Failed();
     error Reentrant();
+    error NotAllJoined();
 
     uint256 private _lock = 1;
     modifier nonReentrant() { if (_lock != 1) revert Reentrant(); _lock = 2; _; _lock = 1; }   // a token with a send hook must not re-enter `distribute` while a withdrawal is in flight
@@ -47,10 +49,11 @@ contract SplitWorker {
         members = members_; shares = shares_;
     }
 
-    /// @notice A person named in the team accepts being a member. Until then they are not a member: the jury and panel exclusions only ever reflect a conflict the person accepted.
+    /// @notice A person named in the team accepts being a member. The team can accept a job only after every listed member has joined (`NotAllJoined`), so every person with a share is a member for the arbiters' conflict exclusions. Until then they are not a member: the jury and panel exclusions only ever reflect a conflict the person accepted.
     function join() external {
         if (!isListed[msg.sender]) revert NotMember();
-        isMember[msg.sender] = true; emit Joined(msg.sender);
+        if (isMember[msg.sender]) return;
+        isMember[msg.sender] = true; joinedCount += 1; emit Joined(msg.sender);
     }
 
     modifier onlyMember() { if (!isMember[msg.sender]) revert NotMember(); _; }
@@ -82,6 +85,7 @@ contract SplitWorker {
 
     /// @dev Pull the bond from the calling member, judged by the balance, and approve the market for exactly that bond.
     function _fund(bytes32 id) internal returns (address token, uint256 bond) {
+        if (joinedCount != members.length) revert NotAllJoined();       // v0.7.1 (V7-C1): everyone who is paid a share has consented, so the conflict exclusions (which read isMember) see every interested person
         ITokyoWork.Job memory j = market.getJob(id);
         token = j.terms.token; bond = j.terms.bond;
         if (bond > 0) {
@@ -111,11 +115,11 @@ contract SplitWorker {
 
     /// @notice Pull any credit the market holds for this team (a payout that could not be sent directly).
     ///         `to` is the team itself, unless every member has approved another address with `approveRescue` (the way out if the token blocks the team contract).
-    function claimCredit(address token, address to) external {
+    function claimCredit(address token, address to) external nonReentrant {
         if (to != address(this) && rescueVotes[to] != members.length) revert NotMember();
         market.withdraw(token, to);
     }
-    function claimCredit(address token) external { market.withdraw(token, address(this)); }
+    function claimCredit(address token) external nonReentrant { market.withdraw(token, address(this)); }
     function approveRescue(address target) external onlyMember {
         if (_rescueVote[target][msg.sender]) return;
         _rescueVote[target][msg.sender] = true; rescueVotes[target] += 1; emit RescueApproved(target, msg.sender);

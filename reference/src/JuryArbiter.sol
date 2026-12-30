@@ -104,7 +104,7 @@ contract JuryArbiter {
 
     error BadConfig(); error BadAmount(); error StillLocked(); error NotOpenable(); error WindowTooShort(); error AlreadyOpen(); error NotOpen();
     error BadPhase(); error TooEarly(); error TooLate(); error NoSource(); error OnlySource(); error NotSeated(); error AlreadyCommitted();
-    error StakeTooLow(); error PoolTooSmall(); error NotStuck(); error BadReveal(); error NotParty(); error NothingToPay(); error BadProof(); error TransferFailed(); error NoOutcome();
+    error StakeTooLow(); error PoolTooSmall(); error LowGas(); error NotStuck(); error BadReveal(); error NotParty(); error NothingToPay(); error BadProof(); error TransferFailed(); error NoOutcome();
 
     struct Config {
         address bondToken; address randomSource; address sink;
@@ -248,7 +248,9 @@ contract JuryArbiter {
         uint256 target = uint256(r.requestBlock) + WEAK_DELAY;
         if (block.number <= target) revert TooEarly();
         if (block.number > target + WEAK_EXPIRY) revert TooLate();
-        _pin(id, c.round, uint256(blockhash(target)), true);
+        bytes32 h = blockhash(target);
+        if (h == bytes32(0)) revert TooLate();   // the EVM keeps only the last 256 hashes: a late pin would use word 0, a panel anyone can compute in advance, whatever WEAK_EXPIRY is
+        _pin(id, c.round, uint256(h), true);
     }
 
     function _checkDrawable(bytes32 id, Case storage c, Round storage r) internal view {
@@ -280,6 +282,7 @@ contract JuryArbiter {
                 _seat[id][rd][a].seated = true; _seatEpoch[id][rd][a] = jurorEpoch[a]; seatsHeld[a] += 1; r.seats.push(a); found++;
             }
         }
+        if (found < n && weak && gasleft() <= PIN_GAS_RESERVE) revert LowGas();   // the open weak pin must not let a caller throw a panel away by supplying too little gas: retry with more
         if (found < n) {                                   // could not fill the panel: undo, allow a new draw
             for (uint256 k; k < r.seats.length; k++) { _seat[id][rd][r.seats[k]].seated = false; seatsHeld[r.seats[k]] -= 1; }
             delete r.seats; r.phase = 0; r.weak = false;
@@ -317,13 +320,22 @@ contract JuryArbiter {
     /// @dev A group the exclusions apply to: a contract that does not claim that everyone is a member. The exclusion is best effort and gas-capped (30,000 per call); a hostile worker contract can make it fail open, which is the poster's risk in choosing to work with it.
     function _isTeam(address group) internal view returns (bool) {
         if (group.code.length == 0) return false;
-        (bool sOk, bytes memory sR) = group.staticcall{gas: 30_000}(abi.encodeWithSelector(0xa230c524, address(uint160(uint256(keccak256("TWP.sentinel"))))));
-        return !(sOk && sR.length == 32 && abi.decode(sR, (uint256)) == 1);   // a contract that claims everyone is a member is not a team: its claim is ignored
+        (bool sOk, uint256 sV) = _word(group, abi.encodeWithSelector(0xa230c524, address(uint160(uint256(keccak256("TWP.sentinel"))))));
+        return !(sOk && sV == 1);   // a contract that claims everyone is a member is not a team: its claim is ignored
     }
 
     function _teamHas(address group, address who) internal view returns (bool) {
-        (bool ok, bytes memory r) = group.staticcall{gas: 30_000}(abi.encodeWithSelector(0xa230c524, who));
-        return ok && r.length == 32 && abi.decode(r, (uint256)) == 1;
+        (bool ok, uint256 v) = _word(group, abi.encodeWithSelector(0xa230c524, who));
+        return ok && v == 1;
+    }
+
+    /// @dev Gas-capped staticcall that copies at most ONE word of the answer: a hostile contract that returns a huge answer cannot make the draw expensive. ok is true only for an answer of exactly 32 bytes.
+    function _word(address target, bytes memory data) private view returns (bool ok, uint256 v) {
+        assembly {
+            ok := staticcall(30000, target, add(data, 32), mload(data), 0, 32)
+            ok := and(ok, eq(returndatasize(), 32))
+            v := mload(0)
+        }
     }
 
     function _isMemberOf(address group, address who) internal view returns (bool) { return _isTeam(group) && _teamHas(group, who); }
@@ -449,7 +461,7 @@ contract JuryArbiter {
         if (!c.open || c.done || r.phase > 1) revert NotStuck();
         ITokyoWork.Job memory j = market.getJob(id);
         uint256 left = j.status == ITokyoWork.Status.Disputed ? _timeLeft(j) : 0;   // zero also when the market already settled the job
-        bool cannotDraw = left == 0 || (r.phase == 0 ? left < _roundBudget() : left < uint256(weakWindow) + commitWindow + revealWindow);
+        bool cannotDraw = left == 0 || (r.phase == 0 ? left < _roundBudget() : left < (r.weak ? uint256(commitWindow) + revealWindow : uint256(weakWindow) + commitWindow + revealWindow));   // v0.7.1 (V7-B1): a weak pin needs only WEAK_DELAY+1 blocks, not another weakWindow
         if (!cannotDraw) revert NotStuck();
         c.done = true; r.phase = 3;                      // a closed case can never be drawn, pinned or settled again (a late weak pin or VRF word would otherwise seat jurors and credit the appeal bond a second time)
         if (c.round == 1) {

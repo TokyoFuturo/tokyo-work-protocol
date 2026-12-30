@@ -74,18 +74,32 @@ contract ValidationArbiter {
     /// @notice The reference registry accepts each request hash once, from the owner of ANY agent, and the receipt hash is public, so someone else can take the plain slot first.
     ///         Then the poster or the worker may pin ONE salt for the job, once, and the request filed under `keccak256(abi.encode(receiptOf(id), salt))` is the only one that counts.
     ///         Only one request can ever count, so asking the validator again under other salts, and keeping the answer that suits, gains nothing. Allowed only while the job is Disputed,
-    ///         the validator is bound, and the plain slot is held by someone other than the bound validator (a free slot, or the validator's own request, needs no salt).
+    ///         the validator is bound, and the plain slot cannot rule for this job: it is held by someone other than the bound validator, or by the bound validator under another agentId,
+    ///         or it was answered before delivery (a free slot, or a request of the validator that can still rule, needs no salt). If the pinned salt's own slot is unusable in the same way, the salt may be replaced once.
     function pinSalt(bytes32 id, bytes32 salt) external {
         address validator = validatorOf[id];
         if (validator == address(0)) revert NotBound();
         ITokyoWork.Job memory j = market.getJob(id);
         if (j.status != ITokyoWork.Status.Disputed) revert BadStatus();
         if (msg.sender != j.poster && msg.sender != j.worker) revert NotParty();
-        if (pinned[id]) revert AlreadyPinned();
-        (address holder,,,,,) = registry.getValidationStatus(market.receiptOf(id));
-        if (holder == address(0) || holder == validator) revert NotBlocked();
+        // v0.7.1 (V7-H1): a slot only blocks the escape if it can NOT produce a ruling for this job. A request that names the bound validator but a wrong agentId, or an answer
+        // that predates the delivery, can never rule, so it must not close the escape. Once a salt is pinned it may be replaced only if its own slot has been squatted the same way.
+        if (pinned[id]) {
+            if (!_unusable(id, keccak256(abi.encode(market.receiptOf(id), saltOf[id])), validator, j)) revert AlreadyPinned();
+        } else if (!_unusable(id, market.receiptOf(id), validator, j)) revert NotBlocked();
         pinned[id] = true; saltOf[id] = salt;
         emit SaltPinned(id, salt);
+    }
+
+    /// @dev True if the slot is held by someone who is not the bound validator, or by the bound validator under a request that `_rule` would always reject (wrong agentId, or answered before delivery).
+    ///      A free slot, or a request of the validator that can still rule (including one still pending), is usable.
+    function _unusable(bytes32, bytes32 requestHash, address validator, ITokyoWork.Job memory j) private view returns (bool) {
+        (address holder, uint256 agentId,, bytes32 responseHash,, uint256 last) = registry.getValidationStatus(requestHash);
+        if (holder == address(0)) return false;
+        if (holder != validator) return true;
+        if (j.agentId != 0 && agentId != j.agentId) return true;
+        if (responseHash != bytes32(0) && last < j.deliveredAt) return true;
+        return false;
     }
 
     /// @notice As `rule`, for the pinned salt. A validator MUST answer one request per receipt, and its answer MUST depend on the receipt alone, never on the salt.

@@ -8,9 +8,9 @@ import {ITokyoWork} from "./ITokyoWork.sol";
 /// @dev WARNING FOR READERS: `record` accepts ANY contract as `market` and trusts what it says, so anyone can create a fake market that mints finished jobs. Counters are keyed by market address: a consumer MUST read `statsOf(market, worker)` only for markets it already trusts (an allowlist it keeps), and never sum across markets it did not choose. `record` is permissionless and counts each (market, job) once. Counts are facts about the market, not a score. The number a consumer should care about is `counterparties`: wash trading between two wallets raises `paid` but not `counterparties`.
 contract JobStats {
     struct Stats {
-        uint32 paid;            // jobs that ended Paid in full after the poster approved (or a ruling or lapse paid in full)
+        uint32 paid;            // jobs that ended Paid in full after the poster approved or a ruling decided for the worker (a standing rejection or a lapsed ruling that paid in full counts as `split`)
         uint32 silence;         // jobs paid (in full, or the `silenceBps` share) only because the poster said nothing and the worker claimed after the review window; `paid` and `split` do not include these
-        uint32 split;           // jobs where the worker was paid part of the reward (a split ruling, or a standing rejection that pays a share)
+        uint32 split;           // jobs where the worker was paid part of the reward, or paid after a rejection that stood or a ruling that lapsed (a split ruling, a standing rejection)
         uint32 rejected;        // jobs where the worker was paid nothing after a rejection or ruling
         uint32 refunded;        // jobs that ended Refunded (the worker abandoned or ran out of time)
         uint32 counterparties;  // distinct posters who actually paid this worker
@@ -37,7 +37,10 @@ contract JobStats {
         Stats storage st = _stats[address(market)][j.worker];
         if (s == ITokyoWork.Status.Paid) {
             _countPoster(address(market), j.worker, j.poster, st);
-            if (market.outcomeOf(id) == ITokyoWork.Outcome.Silence) st.silence++; else st.paid++;
+            ITokyoWork.Outcome o = market.outcomeOf(id);
+            if (o == ITokyoWork.Outcome.Silence) st.silence++;
+            else if (o == ITokyoWork.Outcome.RejectionStood || o == ITokyoWork.Outcome.RulingLapse) st.split++;   // the poster rejected and the terms still paid: not an approval, so not `paid`
+            else st.paid++;
             _paidVolume[address(market)][j.worker][j.terms.token] += j.terms.reward;
         } else if (s == ITokyoWork.Status.Rejected) {
             uint256 share = (j.terms.reward * market.workerBpsOf(id)) / 10_000;

@@ -55,6 +55,12 @@ contract AgentSale is IAgentSale {
         n = abi.decode(r, (uint256));
     }
 
+    function _detachedCount(address market, uint256 agentId) internal view returns (uint256 n) {
+        (bool ok, bytes memory r) = market.staticcall{gas: 50_000}(abi.encodeWithSignature("detachedCountOf(uint256)", agentId));
+        if (!ok || r.length != 32) revert BadListing();
+        n = abi.decode(r, (uint256));
+    }
+
     /// @dev ERC-8004 agent URI (the registry is an ERC-721, so `tokenURI`) hashed; unreadable = hash of nothing.
     function _uriHash(uint256 agentId) internal view returns (bytes32) {
         (bool ok, bytes memory r) = identity.staticcall{gas: 1_000_000}(abi.encodeWithSelector(0xc87b56dd, agentId));
@@ -102,9 +108,9 @@ contract AgentSale is IAgentSale {
     }
 
     function _workHash(uint256 agentId, address[] calldata markets) internal view returns (bytes32) {
-        uint256[] memory open = new uint256[](markets.length);
-        for (uint256 i; i < markets.length; i++) open[i] = _open(markets[i], agentId);
-        return keccak256(abi.encode(markets, open));
+        uint256[] memory open = new uint256[](markets.length); uint256[] memory det = new uint256[](markets.length);
+        for (uint256 i; i < markets.length; i++) { open[i] = _open(markets[i], agentId); det[i] = _detachedCount(markets[i], agentId); }   // a job detached after the buyer looked changes the snapshot, even if nothing else did
+        return keccak256(abi.encode(markets, open, det));
     }
 
     /// @dev Built from four hashes (who controls it, its state, its work, the listing) so each piece stays readable and the stack shallow.
@@ -157,6 +163,7 @@ contract AgentSale is IAgentSale {
         _handover(agentId, l, bound, nft0, tid0);
         if (_contentHash(agentId, metadataKeys) != contentBefore) revert Stale();   // a payment token or control NFT called back and changed the URI or metadata after the snapshot check
         _complete(agentId, l, epochBefore, expectedSnapshot);
+        if (_contentHash(agentId, metadataKeys) != contentBefore) revert Stale();   // and again after the seller's payout: its callback must not change the URI or metadata the buyer checked
         _verifyEnd(agentId, bound, nft0, tid0);                              // after the seller was paid: a payout callback must not take the agent back (revert undoes the whole sale)
         _noOpenJobs(agentId, markets);                                       // a callback during the payment or payout must not have opened work for the buyer
     }
@@ -240,9 +247,10 @@ contract AgentSale is IAgentSale {
 
     /// @dev Same rule as the work escrow: every transfer that succeeds is judged by the balance, so funds that did not leave are credited and funds that left are never also credited.
     function _send(uint256 agentId, address token, address to, uint256 amount) internal {
-        bool ok;
+        bool ok; uint256 out;                                               // out: what really left
         if (token == address(0)) {
             (ok,) = to.call{value: amount, gas: TRANSFER_GAS}("");
+            if (ok) out = amount;
         } else {
             uint256 b0 = _bal(token);
             bytes memory data = abi.encodeWithSelector(0xa9059cbb, to, amount); uint256 g = TRANSFER_GAS;
@@ -250,10 +258,12 @@ contract AgentSale is IAgentSale {
             if (ok) {                                                       // judged by what the balance did, never by the return value
                 uint256 b1 = _bal(token);
                 if (b0 == type(uint256).max || b1 == type(uint256).max) revert BadToken();   // nobody can say whether the money left, so the sale is undone rather than guessed
-                ok = b0 >= b1 && b0 - b1 == amount;
+                out = b0 > b1 ? b0 - b1 : 0;
+                if (out > amount) out = amount;                                // a token that takes more than asked costs the pool, never pays the seller twice
             }
         }
-        if (ok) _owed[token] -= amount; else { _credit[token][to] += amount; emit Credited(agentId, token, to, amount); }
+        if (out > 0) _owed[token] -= out;
+        if (out < amount) { _credit[token][to] += amount - out; emit Credited(agentId, token, to, amount - out); }   // only the part that did not leave: a partial payout is never credited in full (v0.7.1, ApeBucket M3)
     }
 
     function withdraw(address token, address to) external nonReentrant {

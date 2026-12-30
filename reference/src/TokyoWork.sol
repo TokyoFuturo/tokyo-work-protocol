@@ -59,11 +59,12 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     mapping(address => mapping(address => uint256)) private _credit;
     mapping(bytes32 => uint256) private _subSpent;
     mapping(uint256 => uint256) private _agentOpen;   // agentId => jobs accepted and not yet settled
+    mapping(uint256 => uint256) private _detachCount;  // detach calls ever made for an agent: a sale snapshot pins it, so a detach after the buyer looked changes the snapshot
     mapping(bytes32 => bool) private _detached;       // jobs set aside from the open count by `detachAgent`
     uint256 private _lock = 1;
 
     constructor(uint16 feeBps_, address feeRecipient_, address sink_, address reputation_, address identity_, address agentControl_) {
-        if (feeBps_ > MAX_FEE_BPS || sink_ == address(0) || (feeBps_ != 0 && feeRecipient_ == address(0))) revert BadConfig();
+        if (feeBps_ > MAX_FEE_BPS || sink_ == address(0) || (feeBps_ != 0 && feeRecipient_ == address(0)) || sink_ == address(this) || feeRecipient_ == address(this)) revert BadConfig();   // money sent to the market itself could never be taken out
         feeBps = feeBps_; feeRecipient = feeRecipient_; sink = sink_; reputationRegistry = reputation_; identityRegistry = identity_; agentControl = agentControl_;
     }
 
@@ -87,6 +88,8 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (poster == sink || _isGroupMember(t.arbiter, poster)) revert BadTerms();   // the sink must not post (it would capture a bond meant for it), and the poster must not sit on the group that rules on its own job
         if (t.arbiter != address(0) && t.rulingLapseBps < MIN_LAPSE_BPS) revert BadTerms();   // a silent arbiter must never let the poster keep the work for free
         if (t.arbiter != address(0) && t.reservedFor == t.arbiter) revert BadTerms();
+        if (t.admitter != address(0) && (t.admitter == t.arbiter || t.admitter == sink || t.admitter == t.reservedFor)) revert BadTerms();   // a screener must not also rule, profit from forfeits or be the one worker it screens
+        if (t.reservedFor != address(0) && (t.reservedFor == sink || _isGroupMember(t.arbiter, t.reservedFor))) revert BadTerms();   // a reservation nobody may take is refused up front
         if (t.reservedFor != address(0) && (t.reservedUntil <= block.timestamp || t.reservedUntil > t.deadline)) revert BadTerms();
         id = keccak256(abi.encode(block.chainid, address(this), poster, _nonce[poster]++));
         uint256 fee = (t.reward * feeBps) / 10_000;
@@ -153,7 +156,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     }
 
     function acceptAt(bytes32 id, uint256 agentId, uint256 minReward) external nonReentrant {
-        if (_jobs[id].status != Status.Open) revert BadStatus();   // same order as `accept`: a job that is not open is BadStatus before anything about its reward
+        if (_jobs[id].status != Status.Open) revert BadStatus();   // a job that is not open is BadStatus before anything about its reward (`accept` checks NeedAdmission first; the draft lists the real order)
         if (_jobs[id].terms.admitter != address(0)) revert NeedAdmission();
         if (_jobs[id].terms.reward < minReward) revert RewardBelowMinimum();
         _accept(id, agentId);
@@ -185,8 +188,11 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (code.length == 0) return _ecdsaOk(signer, digest, sig);
         // an EIP-7702 delegated account (code is 0xef0100 plus an address) may still sign with its own key; otherwise it is asked as an ERC-1271 contract
         if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00 && _ecdsaOk(signer, digest, sig)) return true;
-        (bool ok, bytes memory r) = signer.staticcall{gas: 100_000}(abi.encodeWithSelector(0x1626ba7e, digest, sig));
-        return ok && r.length >= 32 && bytes4(bytes32(r)) == bytes4(0x1626ba7e);
+        // all remaining gas goes to the signer (ERC-1271 warns against a fixed amount, and a heavy P-256 or multisig check must not be refused); only 32 bytes of the answer are copied, so a returned-data bomb costs nothing
+        bytes memory cd = abi.encodeWithSelector(0x1626ba7e, digest, sig);
+        bool ok; bytes32 w;
+        assembly { ok := staticcall(gas(), signer, add(cd, 32), mload(cd), 0, 32) if lt(returndatasize(), 32) { ok := 0 } w := mload(0) }
+        return ok && bytes4(w) == bytes4(0x1626ba7e);
     }
 
     function _ecdsaOk(address signer, bytes32 digest, bytes calldata sig) private pure returns (bool) {
@@ -212,6 +218,8 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (block.timestamp >= t.deadline) revert TooLate();
         if (msg.sender == j.poster || msg.sender == sink) revert SelfDeal();   // the sink takes forfeited bonds, so it must not be the one who forfeits
         if (t.arbiter != address(0) && (msg.sender == t.arbiter || _isGroupMember(t.arbiter, msg.sender))) revert SelfDeal();
+        if (t.parent != bytes32(0) && msg.sender == _jobs[t.parent].poster) revert SelfDeal();   // the parent's poster must not be the helper that holds the parent's worker hostage
+        if (agentId != 0 && (_ownsAgent(agentId, j.poster) || (t.arbiter != address(0) && _ownsAgent(agentId, t.arbiter)))) revert SelfDeal();   // one agent must not hire itself or judge itself through another of its authorized addresses
         if (t.reservedFor != address(0) && block.timestamp < t.reservedUntil && msg.sender != t.reservedFor) revert NotReserved();
         if (agentId != 0 && !_ownsAgent(agentId, msg.sender)) revert BadAgent();
         if (agentId != 0) _agentOpen[agentId] += 1;
@@ -231,7 +239,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         uint256 agentId = j.agentId;
         if (_detached[id] || (j.status != Status.Active && j.status != Status.Delivered && j.status != Status.RejectPending && j.status != Status.Disputed)) revert BadStatus();
         if (agentId == 0 || !_ownsAgent(agentId, msg.sender) || _ownsAgent(agentId, j.worker)) revert BadAgent();
-        _detached[id] = true;
+        _detached[id] = true; _detachCount[agentId] += 1;
         _agentOpen[agentId] -= 1;
         emit AgentDetached(id, agentId, msg.sender);
     }
@@ -256,8 +264,14 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     function claimAfterSilence(bytes32 id) external nonReentrant {
         Job storage j = _jobs[id];
         if (j.status != Status.Delivered) revert BadStatus();
-        if (block.timestamp < uint256(j.deliveredAt) + j.terms.reviewWindow) revert TooEarly();
+        if (block.timestamp < _silenceAt(j, msg.sender)) revert TooEarly();
         _payWorker(id, j, Outcome.Silence, j.terms.silenceBps);
+    }
+
+    /// @dev When a silent poster pays less than all (silenceBps < 10000) the worker alone may claim for one more review window (at most 3 days), so a stranger cannot cut a payment the poster is about to approve. Then anyone may.
+    function _silenceAt(Job storage j, address who) private view returns (uint256 at) {
+        at = uint256(j.deliveredAt) + j.terms.reviewWindow;
+        if (j.terms.silenceBps < 10_000 && who != j.worker) at += j.terms.reviewWindow < 3 days ? j.terms.reviewWindow : 3 days;
     }
 
     function reject(bytes32 id, bytes32 reasonHash) external nonReentrant {
@@ -319,12 +333,14 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (to == address(0) || to == address(this)) revert BadTerms();   // a credit sent to the market itself could never be taken out again
         _credit[token][msg.sender] = 0;
         _owed[token] -= amount;
-        uint256 b0 = _balSafe(token);
+        uint256 b0 = _balFull(token);
         (bool ok, bytes memory r) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));   // caller pays any gas the token needs
         if (!ok) revert BadToken();
         r;                                                              // the return value is ignored: what the balance did decides, as in `_send`, so a credit is neither locked by an odd return format nor burned by a token that says true and moves nothing
-        uint256 b1 = _balSafe(token);
-        if (b0 == type(uint256).max || b1 == type(uint256).max || b0 < b1 || b0 - b1 != amount) revert BadToken();
+        uint256 b1 = _balFull(token);
+        uint256 out = b0 > b1 ? b0 - b1 : 0;
+        if (out == 0) revert BadToken();                                // nothing left: the credit stays
+        if (out < amount) { _credit[token][msg.sender] = amount - out; _owed[token] += amount - out; amount = out; }   // a partial transfer pays what left and keeps the rest as credit
         emit Withdrawn(token, msg.sender, to, amount);
     }
 
@@ -334,7 +350,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (msg.sender != j.poster) revert NotPoster();
         if (j.status != Status.Open) revert BadStatus();
         if (j.terms.reservedFor != address(0)) revert AlreadyReserved();
-        if (worker == address(0) || worker == j.poster || worker == j.terms.arbiter || _isGroupMember(j.terms.arbiter, worker) || until <= block.timestamp || until > j.terms.deadline) revert BadTerms();
+        if (worker == address(0) || worker == j.poster || worker == j.terms.arbiter || worker == j.terms.admitter || worker == sink || _isGroupMember(j.terms.arbiter, worker) || until <= block.timestamp || until > j.terms.deadline) revert BadTerms();
         j.terms.reservedFor = worker; j.terms.reservedUntil = until;
         emit JobReserved(id, worker, until, j.terms.reward, j.terms.bond);
     }
@@ -346,9 +362,10 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (j.terms.reservedFor != address(0)) revert AlreadyReserved();
         ISealedBidTender T = ISealedBidTender(tender);
         if (T.requesterOf(tenderId) != j.poster || T.phaseOf(tenderId) != ISealedBidTender.Phase.Awarded) revert BadTerms();
-        if (T.termsOf(tenderId).targetRef != keccak256(abi.encode(block.chainid, address(this), id))) revert BadTerms();
+        ISealedBidTender.TenderTerms memory tt = T.termsOf(tenderId);
+        if (tt.targetRef != keccak256(abi.encode(block.chainid, address(this), id)) || tt.contentHash != j.terms.contentHash) revert BadTerms();   // an award for other content must not set this job's price
         ISealedBidTender.Award[] memory a = T.awardOf(tenderId);
-        if (a.length != 1 || a[0].winner == address(0) || a[0].winner == j.poster || a[0].winner == j.terms.arbiter || _isGroupMember(j.terms.arbiter, a[0].winner) || a[0].price == 0 || a[0].price > j.terms.reward) revert BadTerms();
+        if (a.length != 1 || a[0].winner == address(0) || a[0].winner == j.poster || a[0].winner == j.terms.arbiter || a[0].winner == j.terms.admitter || a[0].winner == sink || _isGroupMember(j.terms.arbiter, a[0].winner) || a[0].price == 0 || a[0].price > j.terms.reward) revert BadTerms();
         uint256 surplus = j.terms.reward - a[0].price;
         j.terms.reward = a[0].price;
         _releaseSub(j, surplus);                              // the surplus goes back to the poster below, so a helper job's budget shrinks with it
@@ -362,7 +379,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     function postSub(bytes32 parent, Terms calldata t) external nonReentrant returns (bytes32 id) {
         Job storage p = _jobs[parent];
         if (p.status != Status.Active || msg.sender != p.worker || p.terms.parent != bytes32(0)) revert BadStatus();
-        if (t.deadline > p.terms.deadline || t.token != p.terms.token) revert BadTerms();
+        if (uint256(t.deadline) + t.reviewWindow > p.terms.deadline || t.token != p.terms.token) revert BadTerms();   // the helper job must be reviewable before the parent's own delivery time runs out
         uint256 cap = (p.terms.reward * (10_000 - MIN_MARGIN_BPS)) / 10_000;
         if (t.reward > cap) revert BadTerms();   // checked first so a huge reward is BadTerms, not an overflow panic
         uint256 spent = _subSpent[parent] + t.reward;
@@ -387,7 +404,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     // ------------------------------------------------------------------ settlement core
     /// @dev Worker gets `bps` of the reward plus the bond back; poster gets the rest of the reward.
     function _payWorker(bytes32 id, Job storage j, Outcome o, uint16 bps) internal {
-        uint256 share = (j.terms.reward * bps) / 10_000;
+        uint256 share = (j.terms.reward * bps + (o == Outcome.Silence ? 9_999 : 0)) / 10_000;   // silence rounds the worker's share UP, so "at least silenceBps" holds to the unit (bps <= 10000, so it never exceeds the reward)
         _settle[id] = uint24(bps);
         _releaseSub(j, j.terms.reward - share);               // whatever goes back to a helper job's poster is no longer committed
         _finish(id, j, share == j.terms.reward ? Status.Paid : Status.Rejected, o, share + j.terms.bond, j.terms.reward - share, 0);
@@ -413,16 +430,20 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     ///      A token whose balance cannot be read at that moment is credited (the damage stays inside that one token).
     function _send(bytes32 id, address token, address to, uint256 amount) internal {
         uint256 b0 = _balSafe(token);
-        bool ok;
-        bytes memory data = abi.encodeWithSelector(0xa9059cbb, to, amount);
-        uint256 g = TRANSFER_GAS;
-        assembly { ok := call(g, token, 0, add(data, 32), mload(data), 0, 32) }
-        if (ok) {                                                       // judged by what the balance did, never by the return value: a token that says true and moves nothing is credited, not paid
-            uint256 b1 = _balSafe(token);
-            ok = b0 != type(uint256).max && b1 != type(uint256).max && b0 >= b1 && b0 - b1 == amount;
+        uint256 out;                                                    // what really left the market
+        if (b0 != type(uint256).max) {                                  // an unreadable balance is never paid into: credit only
+            bool ok; bool clean;
+            bytes memory data = abi.encodeWithSelector(0xa9059cbb, to, amount);
+            uint256 g = TRANSFER_GAS;
+            assembly { ok := call(g, token, 0, add(data, 32), mload(data), 0, 32) clean := or(iszero(returndatasize()), and(eq(returndatasize(), 32), eq(mload(0), 1))) }
+            if (ok) {                                                   // judged by what the balance did, never by the return value, except when the balance cannot be read after the call
+                uint256 b1 = _balSafe(token);
+                out = b1 == type(uint256).max ? (clean ? amount : 0) : (b0 > b1 ? b0 - b1 : 0);
+                if (out > amount) out = amount;                         // a token that takes more than asked costs the market, never pays the worker twice
+            }
         }
-        if (ok) { _owed[token] -= amount; }
-        else { _credit[token][to] += amount; emit Credited(id, token, to, amount); }
+        if (out > 0) _owed[token] -= out;
+        if (out < amount) { _credit[token][to] += amount - out; emit Credited(id, token, to, amount - out); }   // only the part that did not leave: a partial payout is never credited in full
     }
 
     /// @dev balanceOf of this market, or type(uint256).max if the token does not answer cleanly within the gas cap. Never reverts.
@@ -442,7 +463,14 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (_bal(token) < _owed[token]) revert Insolvent();
     }
 
-    function _bal(address token) private view returns (uint256) {
+    /// @dev The balance read used when money comes in: the SAME gas cap as the payout side, so a token whose balance cannot be read there is refused at posting, not stuck at payout.
+    function _bal(address token) private view returns (uint256 v) {
+        v = _balSafe(token);
+        if (v == type(uint256).max) revert BadToken();
+    }
+
+    /// @dev Uncapped read for `withdraw`, where the caller pays the gas.
+    function _balFull(address token) private view returns (uint256) {
         (bool ok, bytes memory r) = token.staticcall(abi.encodeWithSelector(0x70a08231, address(this)));
         if (!ok || r.length != 32) revert BadToken();
         return abi.decode(r, (uint256));
@@ -470,7 +498,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     /// @dev The worker's share of the REWARD (the bond is not reward): expiry pays the worker nothing, every other path returns the bond with the share. Judged on the share in bps, so a tiny partial that floors to zero is a partial, not a non-payment.
     function _reputationFor(bytes32 id, Job storage j, Outcome o, uint256 toWorker) internal {
         uint256 rewardShare = o == Outcome.Expired ? 0 : toWorker - j.terms.bond;
-        _writeReputation(id, j, rewardShare == j.terms.reward, rewardShare == 0 && uint16(_settle[id]) == 0);
+        _writeReputation(id, j, rewardShare == j.terms.reward && o != Outcome.RejectionStood && o != Outcome.RulingLapse, rewardShare == 0 && uint16(_settle[id]) == 0);   // a rejection that stood or a lapsed ruling is never written as 'paid', even when the terms made it pay in full
     }
 
     function _writeReputation(bytes32 id, Job storage j, bool paidInFull, bool unpaid) internal {
@@ -478,7 +506,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (reputationRegistry == address(0) || identityRegistry == address(0) || aid == 0 || (!paidInFull && !unpaid)) return;
         bytes memory data = abi.encodeWithSignature(
             "giveFeedback(uint256,int128,uint8,string,string,string,string,bytes32)",
-            aid, paidInFull ? int128(1) : int128(-1), uint8(0), "twp.job", paidInFull ? "paid" : "unpaid", "", "", j.deliverable
+            aid, paidInFull ? int128(100) : int128(-100), uint8(2), "twp.job", paidInFull ? "paid" : "unpaid", "", "", bytes32(0)
         );
         address reg = reputationRegistry; uint256 g = REPUTATION_GAS; bool ok;
         if (gasleft() < (g * 64) / 63 + 40_000) revert LowGas(); // the 63/64 rule must not let a caller starve the write
@@ -488,6 +516,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
 
     // ------------------------------------------------------------------ views
     function openJobsOf(uint256 agentId) external view returns (uint256) { return _agentOpen[agentId]; }
+    function detachedCountOf(uint256 agentId) external view returns (uint256) { return _detachCount[agentId]; }   // monotonic: every `detachAgent` for this agent ever
     function getJob(bytes32 id) external view returns (Job memory) { return _jobs[id]; }
     function statusOf(bytes32 id) external view returns (Status) { return _jobs[id].status; }
     function count() external view returns (uint256) { return _ids.length; }
@@ -526,7 +555,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         Job storage j = _jobs[id];
         Status s = j.status;
         if (s == Status.Open || s == Status.Active) return (j.terms.deadline + 1, this.expire.selector);
-        if (s == Status.Delivered) return (j.deliveredAt + j.terms.reviewWindow, this.claimAfterSilence.selector);
+        if (s == Status.Delivered) return (uint64(_silenceAt(j, address(0))), this.claimAfterSilence.selector);   // the time from which ANYONE may claim
         if (s == Status.RejectPending) return (j.terms.arbiter == address(0) ? j.stateAt : j.stateAt + j.terms.escalateWindow, this.settleRejection.selector);
         if (s == Status.Disputed) return (j.stateAt + j.terms.rulingWindow, this.settleLapsedRuling.selector);
         return (0, bytes4(0));
