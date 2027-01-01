@@ -1,6 +1,6 @@
 {
   "name": "tokyo-work-client",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "private": true,
   "description": "Builds UNSIGNED transactions for the Tokyo Work Protocol reference contracts. Holds no keys, signs nothing, sends nothing.",
   "type": "module",
