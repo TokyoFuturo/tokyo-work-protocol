@@ -36,6 +36,14 @@ export class TokyoWorkClient {
     return this.tx(this.opts.arbiter, juryArbiterAbi, fn, args, d);
   }
   private get r(): PublicClient { if (!this.opts.reader) throw new Error("no reader (PublicClient) configured: reads are unavailable"); return this.opts.reader; }
+  private chainOk?: Promise<void>;
+  /** The reader, after checking once that it is connected to opts.chainId (else every read and description could come from the wrong chain). */
+  private async rd(): Promise<PublicClient> {
+    const r = this.r;
+    this.chainOk ??= r.getChainId().then((id) => { if (id !== this.opts.chainId) throw new Error(`refused: the reader is on chain ${id} but the client is configured for chain ${this.opts.chainId}`); });
+    try { await this.chainOk; } catch (e) { this.chainOk = undefined; throw e; }
+    return r;
+  }
 
   /** Terms with safe defaults: no arbiter, no admission, no reservation. The caller supplies the money terms and the content hash. */
   static terms(p: Pick<Terms, "token" | "reward" | "deadline" | "contentHash"> & Partial<Terms>): Terms {
@@ -44,32 +52,62 @@ export class TokyoWorkClient {
   }
 
   // ---- approvals (the market pulls reward + fee at post, and the bond at accept)
-  approveToken(token: Address, spender: Address, amount: bigint): UnsignedTx {
+  /** Low level: approve `amount` (raw base units) of `token` to the configured market or arbiter. `cap` is the most this job can need; an amount above it is refused. Prefer approveForPost / approveForAccept, which compute the cap. */
+  approveToken(token: Address, spender: Address, amount: bigint, cap: bigint): UnsignedTx {
     const ok = [this.opts.market, this.opts.arbiter].some((a) => a && a.toLowerCase() === spender.toLowerCase());
     if (!ok) throw new Error("refused: the spender must be the configured market or arbiter");
-    if (amount >= 1n << 128n) throw new Error("refused: no unlimited or near-unlimited approvals (amount must be below 2^128); approve the exact amount you need");
-    return this.tx(token, ERC20_APPROVE, "approve", [spender, amount], `Allow ${spender} to move ${amount} of ${token}`);
+    if (amount > cap) throw new Error(`refused: amount ${amount} is above the job-sized cap ${cap}; approve only what this job needs`);
+    return this.tx(token, ERC20_APPROVE, "approve", [spender, amount], `Allow ${spender} to move ${amount} raw base units (no decimals applied) of token ${token}`);
+  }
+  /** Approve exactly reward + fee for posting (the fee rate is read from the market; needs a reader). */
+  async approveForPost(token: Address, reward: bigint): Promise<UnsignedTx> {
+    const bps = BigInt((await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "feeBps" })) as number);
+    const need = reward + (reward * bps) / 10_000n;
+    const tx = this.approveToken(token, this.opts.market, need, need);
+    return { ...tx, description: `${tx.description}; covers reward ${reward} + fee ${need - reward} for posting a job` };
+  }
+  /** Approve exactly the bond of an Open job, in that job's own token (needs a reader). */
+  async approveForAccept(id: Hex): Promise<UnsignedTx> {
+    const j = (await this.getJob(id)) as any; const t = j.terms as Terms;
+    const tx = this.approveToken(t.token, this.opts.market, t.bond, t.bond);
+    return { ...tx, description: `${tx.description}; covers the bond of job ${id}` };
   }
 
   // ---- the lifecycle
-  post(t: Terms) { return this.m("post", [t], `Post a job on market ${this.opts.market} (chain ${this.opts.chainId}): ${describeTerms(t)}`); }
+  /** A non-zero `t.parent` is routed to postSub (the market's post() reverts for a parent; only the parent's worker may call postSub). */
+  post(t: Terms) {
+    const d = `on market ${this.opts.market} (chain ${this.opts.chainId}): ${describeTerms(t)}`;
+    return t.parent !== ZERO32 ? this.m("postSub", [t.parent, t], `Post a helper job under parent ${t.parent} ${d}`) : this.m("post", [t], `Post a job ${d}`);
+  }
   accept(id: Hex, agentId = 0n) { return this.m("accept", [id, agentId], `Accept job ${id}`); }
-  /** Reads the live job first (needs a reader). Refuses if its bond exceeds `maxBond` or keccak256(abi.encode(terms)) differs from `expectedTermsHash`. */
-  async acceptDescribed(id: Hex, agentId = 0n, o: { minReward?: bigint; maxBond?: bigint; expectedTermsHash?: Hex } = {}): Promise<UnsignedTx> {
-    const j = (await this.getJob(id)) as any; const t = j.terms as Terms;
+  /** Reads the live job and refuses unless it is Open, its bond is within `maxBond`, its terms hash equals `expectedTermsHash` and its admitter equals `admitter` (each only when given). */
+  private async openJob(id: Hex, o: { maxBond?: bigint; expectedTermsHash?: Hex; admitter?: Address }) {
+    const j = (await this.getJob(id)) as any; const t = j.terms as Terms; const status = STATUS[j.status as number];
+    if (status !== "Open") throw new Error(`refused: job ${id} is ${status}, not Open`);
     if (o.maxBond !== undefined && t.bond > o.maxBond) throw new Error(`refused: the job's bond ${t.bond} exceeds maxBond ${o.maxBond}`);
     if (o.expectedTermsHash !== undefined && termsHashOf(t).toLowerCase() !== o.expectedTermsHash.toLowerCase()) throw new Error(`refused: the job's terms hash ${termsHashOf(t)} differs from the expected ${o.expectedTermsHash}`);
-    const d = `poster=${j.poster} token=${t.token} reward=${t.reward} bond=${t.bond} deadline=${t.deadline} arbiter=${t.arbiter} admitter=${t.admitter}`;
-    return o.minReward !== undefined
-      ? this.m("acceptAt", [id, agentId, o.minReward], `Accept job ${id} only if the reward is at least ${o.minReward} (${d})`)
-      : this.m("accept", [id, agentId], `Accept job ${id} (${d})`);
+    if (o.admitter !== undefined && t.admitter.toLowerCase() !== o.admitter.toLowerCase()) throw new Error(`refused: the job's admitter ${t.admitter} differs from the given ${o.admitter}`);
+    return { j, t, status, desc: `status=${status} market=${this.opts.market} chainId=${this.opts.chainId} poster=${j.poster} ${describeTerms(t)}` };
+  }
+  /** Reads the live job first (needs a reader). Refuses a non-Open job, a bond above `maxBond`, or terms whose hash differs from `expectedTermsHash`. Always binds the reward (acceptAt with max(minReward, live reward)). */
+  async acceptDescribed(id: Hex, agentId = 0n, o: { minReward?: bigint; maxBond?: bigint; expectedTermsHash?: Hex } = {}): Promise<UnsignedTx> {
+    const { t, desc } = await this.openJob(id, o);
+    const floor = o.minReward !== undefined && o.minReward > t.reward ? o.minReward : t.reward;
+    return this.m("acceptAt", [id, agentId, floor], `Accept job ${id} agentId=${agentId} only if the reward is at least ${floor} (${desc})`);
   }
   /** Only for a job whose terms name an admitter: submits the admitter's signed voucher. */
   acceptWithAdmission(id: Hex, agentId: bigint, voucherDeadline: bigint, signature: Hex) { return this.m("acceptWithAdmission", [id, agentId, voucherDeadline, signature], `Accept job ${id} with an admission voucher signed by the job's admitter (voucher valid until ${voucherDeadline})`); }
-  /** EIP-712 typed data for an admission voucher, derived from the ON-CHAIN job (reward and terms hash are never caller-supplied). Needs a reader. */
-  async admissionTypedData(id: Hex, worker: Address, agentId: bigint, voucherDeadline: bigint) {
-    const j = (await this.getJob(id)) as any; const t = j.terms as Terms;
+  /** Like acceptWithAdmission, but reads the live job first (needs a reader): refuses a non-Open job, a bond above maxBond, a terms-hash mismatch, or an admitter that differs from `admitter`; prints the terms. */
+  async acceptWithAdmissionDescribed(id: Hex, agentId: bigint, voucherDeadline: bigint, signature: Hex, o: { maxBond?: bigint; expectedTermsHash?: Hex; admitter?: Address } = {}): Promise<UnsignedTx> {
+    const { desc } = await this.openJob(id, o);
+    const tx = this.acceptWithAdmission(id, agentId, voucherDeadline, signature);
+    return { ...tx, description: `${tx.description} agentId=${agentId} (${desc})` };
+  }
+  /** EIP-712 typed data for an admission voucher, derived from the ON-CHAIN job (reward and terms hash are never caller-supplied). Needs a reader; refuses as acceptWithAdmissionDescribed does. `description` prints the terms; it is not part of the signed message. */
+  async admissionTypedData(id: Hex, worker: Address, agentId: bigint, voucherDeadline: bigint, o: { maxBond?: bigint; expectedTermsHash?: Hex; admitter?: Address } = {}) {
+    const { t, desc } = await this.openJob(id, o);
     return {
+      description: `Admission voucher for job ${id} worker=${worker} agentId=${agentId} valid until ${voucherDeadline} (${desc})`,
       domain: { name: "TokyoWork", version: "1", chainId: this.opts.chainId, verifyingContract: this.opts.market },
       types: { Accept: [{ name: "id", type: "bytes32" }, { name: "worker", type: "address" }, { name: "agentId", type: "uint256" }, { name: "deadline", type: "uint64" }, { name: "reward", type: "uint256" }, { name: "termsHash", type: "bytes32" }] },
       primaryType: "Accept" as const,
@@ -79,10 +117,11 @@ export class TokyoWorkClient {
   acceptAt(id: Hex, agentId: bigint, minReward: bigint) { return this.m("acceptAt", [id, agentId, minReward], `Accept job ${id} only if the reward is at least ${minReward}`); }
   deliver(id: Hex, deliverable: Hex) { return this.m("deliver", [id, deliverable], `Deliver work (hash ${deliverable}) for ${id}`); }
   approve(id: Hex) { return this.m("approve", [id], `Approve and pay job ${id}`); }
-  /** Reads the live job first (needs a reader) and states what is being paid and to whom. */
+  /** Reads the live job first (needs a reader). Refuses unless it is Delivered, and prints the deliverable hash being paid for. */
   async approveDescribed(id: Hex): Promise<UnsignedTx> {
-    const j = (await this.getJob(id)) as any; const t = j.terms as Terms;
-    return this.m("approve", [id], `Approve and pay job ${id} (poster=${j.poster} worker=${j.worker} token=${t.token} reward=${t.reward} bond=${t.bond} deadline=${t.deadline} arbiter=${t.arbiter} admitter=${t.admitter})`);
+    const j = (await this.getJob(id)) as any; const t = j.terms as Terms; const status = STATUS[j.status as number];
+    if (status !== "Delivered") throw new Error(`refused: job ${id} is ${status}, not Delivered`);
+    return this.m("approve", [id], `Approve and pay job ${id} status=${status} market=${this.opts.market} chainId=${this.opts.chainId} poster=${j.poster} worker=${j.worker} deliverable=${j.deliverable} ${describeTerms(t)}`);
   }
   reject(id: Hex, reasonHash: Hex) { return this.m("reject", [id, reasonHash], `Reject job ${id} (reason hash ${reasonHash})`); }
   dispute(id: Hex) { return this.m("dispute", [id], `Dispute the rejection of ${id}`); }
@@ -114,10 +153,10 @@ export class TokyoWorkClient {
   }
 
   // ---- reads (need a reader)
-  async nextId(poster: Address): Promise<Hex> { return (await this.r.readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "nextId", args: [poster] })) as Hex; }
-  async statusOf(id: Hex): Promise<(typeof STATUS)[number]> { const s = (await this.r.readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "statusOf", args: [id] })) as number; return STATUS[s]!; }
-  async getJob(id: Hex) { return this.r.readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "getJob", args: [id] }); }
-  async nextTimeout(id: Hex) { const [at, selector] = (await this.r.readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "nextTimeout", args: [id] })) as [bigint, Hex]; return { at, selector }; }
-  async claimable(token: Address, who: Address) { return (await this.r.readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "claimable", args: [token, who] })) as bigint; }
-  async workerBpsOf(id: Hex) { return Number(await this.r.readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "workerBpsOf", args: [id] })); }
+  async nextId(poster: Address): Promise<Hex> { return (await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "nextId", args: [poster] })) as Hex; }
+  async statusOf(id: Hex): Promise<(typeof STATUS)[number]> { const s = (await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "statusOf", args: [id] })) as number; return STATUS[s]!; }
+  async getJob(id: Hex) { return (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "getJob", args: [id] }); }
+  async nextTimeout(id: Hex) { const [at, selector] = (await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "nextTimeout", args: [id] })) as [bigint, Hex]; return { at, selector }; }
+  async claimable(token: Address, who: Address) { return (await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "claimable", args: [token, who] })) as bigint; }
+  async workerBpsOf(id: Hex) { return Number(await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "workerBpsOf", args: [id] })); }
 }
