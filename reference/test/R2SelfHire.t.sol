@@ -19,7 +19,7 @@ contract R2SelfHire is Test {
     function test_R2_one_external_job_scores_four_times_for_one_agent() public {
         vm.prank(poster); bytes32 parent = m.post(_t(100_000, keccak256("p")));
         vm.prank(A); m.accept(parent, 7);
-        I.Terms memory c = _t(10_000, keccak256("s")); c.deadline = uint64(block.timestamp + 1 days); c.reviewWindow = 1 hours;
+        I.Terms memory c = _t(10_000, keccak256("s")); c.deadline = uint64(block.timestamp + 1 days); c.reviewWindow = 1 hours; c.escalateWindow = 1 hours; c.rulingWindow = 1 hours;
         vm.prank(A); bytes32 sub = m.postSub(parent, c);
         vm.prank(B); vm.expectRevert(I.SelfDeal.selector); m.accept(sub, 7);   // R2-9: the agent's other authorized address cannot take its own helper job as the agent
         vm.prank(A); m.deliver(parent, keccak256("done"));

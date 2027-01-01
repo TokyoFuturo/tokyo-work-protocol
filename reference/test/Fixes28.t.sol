@@ -145,9 +145,9 @@ contract Fixes28CoreTest is CreateHelper {
     }
     function test_a_huge_sub_job_reward_is_bad_terms_not_a_panic() public {
         vm.prank(poster); bytes32 id = m.post(_t(address(0))); vm.prank(worker); m.accept(id, 0);
-        I.Terms memory ok = _t(address(0)); ok.reward = 10e6; ok.deadline = uint64(block.timestamp + 1 days); ok.reviewWindow = 1 hours;
+        I.Terms memory ok = _t(address(0)); ok.reward = 10e6; ok.deadline = uint64(block.timestamp + 1 days); ok.reviewWindow = 1 hours; ok.escalateWindow = 1 hours; ok.rulingWindow = 1 hours;
         vm.prank(worker); m.postSub(id, ok);                                                                   // something is already committed, so an addition can overflow
-        I.Terms memory s = _t(address(0)); s.reward = type(uint256).max; s.deadline = uint64(block.timestamp + 1 days); s.reviewWindow = 1 hours;
+        I.Terms memory s = _t(address(0)); s.reward = type(uint256).max; s.deadline = uint64(block.timestamp + 1 days); s.reviewWindow = 1 hours; s.escalateWindow = 1 hours; s.rulingWindow = 1 hours;
         vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(id, s);
     }
 

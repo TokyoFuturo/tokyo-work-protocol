@@ -31,7 +31,7 @@ contract R2New is Test {
     }
     function _t(address adm, uint16 silence) internal view returns (I.Terms memory t) {
         t = I.Terms({token: address(tok), reward: 1_000_000, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: silence, arbiter: address(0), admitter: adm, reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("task"), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: silence, arbiter: address(0), admitter: adm, reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
     }
 
     // R2-13: a heavy ERC-1271 admitter is no longer refused; a returned-data bomb still fails closed
@@ -60,7 +60,7 @@ contract R2New is Test {
         vm.warp(block.timestamp + 1); m.expire(id);                         // at expiredAt exactly the refund works
         vm.prank(poster); bytes32 id2 = m.post(_t(address(0), 10_000));
         vm.prank(worker); m.accept(id2, 0); vm.prank(worker); m.deliver(id2, keccak256("w"));
-        assertEq(ad.getJob(1).expiredAt, type(uint256).max);
+        (uint64 at,) = m.nextTimeout(id2); assertEq(ad.getJob(1).expiredAt, at);   // v0.7.2: the time the market settles it, not 'never'
     }
     function test_adapter_partial_payout_reads_completed_with_a_share() public {
         vm.prank(poster); bytes32 id = m.post(_t(address(0), 9_999));
@@ -85,7 +85,7 @@ contract R2New is Test {
         td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 100_000);
         td.setContent(keccak256("SOMETHING ELSE"));
         vm.prank(poster); vm.expectRevert(I.BadTerms.selector); m.reserveFromTender(id, address(td), bytes32(uint256(1)));
-        td.setContent(keccak256("task"));
+        td.setContent(keccak256("c"));
         vm.prank(poster); m.reserveFromTender(id, address(td), bytes32(uint256(1)));
         assertEq(m.getJob(id).terms.reward, 100_000);
     }

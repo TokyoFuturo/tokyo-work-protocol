@@ -387,11 +387,11 @@ contract TokyoWorkTest is Test {
     function test_sub_job_rules() public {
         bytes32 parent = _active(arb);
         _fund(worker, address(tok));
-        I.Terms memory c = _terms(address(tok), arb); c.reward = 400e6; c.bond = 0; c.deadline = uint64(block.timestamp + 2 days); c.reviewWindow = 1 days;
+        I.Terms memory c = _terms(address(tok), arb); c.reward = 400e6; c.bond = 0; c.deadline = uint64(block.timestamp + 2 days); c.reviewWindow = 1 hours; c.escalateWindow = 1 hours; c.rulingWindow = 1 hours;
         vm.prank(poster); vm.expectRevert(I.BadStatus.selector); m.postSub(parent, c);          // only the parent's worker
         vm.prank(worker); bytes32 child = m.postSub(parent, c);
         assertEq(m.getJob(child).poster, worker); assertEq(m.getJob(child).terms.parent, parent);
-        assertEq(m.subSpent(parent), 400e6);
+        assertEq(m.subSpent(parent), 420e6);   // v0.7.2: the reward 400e6 plus the 5% fee the worker paid on it
         c.reward = 501e6; vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(parent, c);   // 400+501 > 90% of 1000
         c.reward = 400e6; c.deadline = uint64(block.timestamp + 5 days);
         vm.prank(worker); vm.expectRevert(I.BadTerms.selector); m.postSub(parent, c);             // child may not outlive parent

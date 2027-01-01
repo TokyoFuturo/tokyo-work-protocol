@@ -32,7 +32,7 @@ contract R2M5Test is Test {
         assertEq(reg.n(), 0, "no reputation is written for a rejection that stood");
         st.record(m, id);
         JobStats.Stats memory s = st.statsOf(address(m), W);
-        assertEq(s.paid, 0); assertEq(s.split, 1); assertEq(s.counterparties, 1);
+        assertEq(s.paid, 0); assertEq(s.split, 1); assertEq(s.counterparties, 0);   // v0.7.2: a rejection that stood is not a counterparty
     }
     function test_lapsed_ruling_paid_in_full_is_split_and_writes_no_reputation() public {
         bytes32 id = _deliver(_terms(0, 10_000, address(0xA2B)));

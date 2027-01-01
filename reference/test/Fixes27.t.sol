@@ -61,7 +61,7 @@ contract Fixes27Test is Test {
     }
     function _post(address arbiter) internal returns (bytes32 id) {
         I.Terms memory t = I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); id = m.post(t);
     }
     function _delivered(address arbiter) internal returns (bytes32 id) {
@@ -119,7 +119,7 @@ contract Fixes27Test is Test {
         LyingToken lt = new LyingToken();
         lt.mint(poster, 1e12); vm.prank(poster); lt.approve(address(m), type(uint256).max);
         I.Terms memory t = I.Terms({token: address(lt), reward: R, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(worker); m.accept(id, 0); vm.prank(worker); m.deliver(id, keccak256("w"));
         vm.prank(poster); m.approve(id);
@@ -149,7 +149,7 @@ contract Fixes27Test is Test {
     function test_the_sink_can_neither_post_nor_accept() public {
         address sinkAddr = address(0x51); tok.mint(sinkAddr, 1e12); vm.prank(sinkAddr); tok.approve(address(m), type(uint256).max);
         I.Terms memory t = I.Terms({token: address(tok), reward: R, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(sinkAddr); vm.expectRevert(I.BadTerms.selector); m.post(t);
         bytes32 id = _post(address(0));
         vm.prank(sinkAddr); vm.expectRevert(I.SelfDeal.selector); m.accept(id, 0);
@@ -186,7 +186,7 @@ contract Fixes27Test is Test {
         vm.prank(poster); nt.approve(address(m), type(uint256).max);
         SplitWorker team = _team(); vm.prank(a); team.join(); vm.prank(address(0xB1B)); team.join();   // v0.7.1: every listed member joins before the team accepts
         I.Terms memory t = I.Terms({token: address(nt), reward: R, bond: 10e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(a); nt.approve(address(team), 10e6);
         vm.prank(a); team.accept(id, 0);

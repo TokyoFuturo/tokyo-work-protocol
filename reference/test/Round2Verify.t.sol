@@ -22,7 +22,7 @@ contract R2Silence is SilenceBpsTest {
         uint256 w0 = tok.balanceOf(worker);
         vm.warp(block.timestamp + 72 hours);
         vm.prank(address(0xBAD)); vm.expectRevert(I.TooEarly.selector); m.claimAfterSilence(id);   // R2-4: a stranger must wait one more review window
-        (uint64 at,) = m.nextTimeout(id); assertEq(uint256(at), vm.getBlockTimestamp() + 72 hours, "nextTimeout reports the time from which anyone may claim");
+        (uint64 at,) = m.nextTimeout(id); assertEq(uint256(at), vm.getBlockTimestamp(), "nextTimeout reports the time from which the worker may claim");
         vm.prank(poster); m.approve(id);
         assertEq(tok.balanceOf(worker) - w0, 1100e6, "the poster's approve still pays in full");
         // and the job cannot get stuck: with nobody acting, a stranger can claim after the grace

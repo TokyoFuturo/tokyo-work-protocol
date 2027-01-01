@@ -13,7 +13,7 @@ contract IdsTest is Test {
         assertEq(type(ITokyoWorkSubJobs).interfaceId, bytes4(0x014d1a68));
         assertEq(type(ITokyoWorkReputation).interfaceId, bytes4(0xdb955c17));
         assertEq(type(ITokyoWorkAdmission).interfaceId, bytes4(0xb9020d8e));
-        assertEq(type(ITokyoWorkAgentJobs).interfaceId, bytes4(0xdf446049));
+        assertEq(type(ITokyoWorkAgentJobs).interfaceId, bytes4(0xb4fc977d));
         assertEq(type(ITokyoWorkBatch).interfaceId, bytes4(0x8aa61f18));
         assertEq(type(IAgentControl).interfaceId, bytes4(0x05d7ceea));
         assertEq(type(IAgentSale).interfaceId, bytes4(0x77bf82fd));
@@ -21,7 +21,7 @@ contract IdsTest is Test {
     function test_market_reports_every_extension() public {
         TokyoWork m = new TokyoWork(0, address(0), address(1), address(0), address(0), address(0));
         assertTrue(m.supportsInterface(0x01ffc9a7)); assertTrue(m.supportsInterface(0xac33d4f2)); assertTrue(m.supportsInterface(0x7cefb23c)); assertTrue(m.supportsInterface(0x014d1a68));
-        assertFalse(m.supportsInterface(0xdb955c17), "reputation id only when a registry is configured"); assertTrue(m.supportsInterface(0xb9020d8e)); assertTrue(m.supportsInterface(0xdf446049)); assertTrue(m.supportsInterface(0x8aa61f18));
+        assertFalse(m.supportsInterface(0xdb955c17), "reputation id only when a registry is configured"); assertTrue(m.supportsInterface(0xb9020d8e)); assertTrue(m.supportsInterface(0xb4fc977d)); assertTrue(m.supportsInterface(0x8aa61f18));
         assertFalse(m.supportsInterface(0xffffffff)); assertFalse(m.supportsInterface(0x77bf82fd));
     }
     /// Forge does not enforce EIP-170 in tests; a real chain does.

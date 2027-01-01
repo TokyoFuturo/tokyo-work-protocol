@@ -64,12 +64,15 @@ contract MockTender {
     enum Phase { None, Commit, Reveal, Awarded, Void }
     struct TenderTerms { bytes32 targetRef; address mechanism; uint256 reserve; uint256 units; uint64 commitDeadline; uint64 revealDeadline; uint256 bond; address bondAsset; address slashRecipient; uint256 maxBidders; bytes4 integrationProfile; bytes32 contentHash; }
     struct Award { address winner; uint256 price; }
-    address public req; Phase public ph; bytes32 public ref; bytes32 public content; Award[] public aw;
+    address public req; Phase public ph; bytes32 public ref; bytes32 public content = keccak256("c"); Award[] public aw;
+    uint256 public units = 1; uint64 public revealAt;   // v0.7.2: one unit, reveal time already past by default
     function setContent(bytes32 c) external { content = c; }
+    function setUnits(uint256 u) external { units = u; }
+    function setRevealAt(uint64 t) external { revealAt = t; }
     function set(address r, Phase p, bytes32 t, address w, uint256 price) external { req = r; ph = p; ref = t; delete aw; aw.push(Award(w, price)); }
     function requesterOf(bytes32) external view returns (address) { return req; }
     function phaseOf(bytes32) external view returns (Phase) { return ph; }
-    function termsOf(bytes32) external view returns (TenderTerms memory t) { t.targetRef = ref; t.contentHash = content; }
+    function termsOf(bytes32) external view returns (TenderTerms memory t) { t.targetRef = ref; t.contentHash = content; t.units = units; t.revealDeadline = revealAt; }
     function awardOf(bytes32) external view returns (Award[] memory) { return aw; }
 }
 

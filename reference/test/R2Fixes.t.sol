@@ -123,9 +123,8 @@ contract R2Over is Test {
         vm.prank(p); bytes32 a = m.post(x); x.contentHash = keccak256("b"); vm.prank(p); m.post(x);
         vm.prank(w); m.accept(a, 0); vm.prank(w); m.deliver(a, keccak256("w"));
         t.setExtra(500);
-        vm.prank(p); m.approve(a);
-        assertEq(t.balanceOf(w), 10_000, "the worker is paid once");
-        assertEq(m.owed(address(t)), 10_000, "the market owes the other job's 10,000, no less (the extra 500 is the token's cost to the market)");
+        vm.prank(p); vm.expectRevert(I.BadToken.selector); m.approve(a);   // v0.7.2: undone instead of paid from other jobs' escrow
+        assertEq(m.owed(address(t)), 20_000); assertEq(t.balanceOf(address(m)), 20_000);
     }
 }
 

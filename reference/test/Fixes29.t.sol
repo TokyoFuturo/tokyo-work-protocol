@@ -57,7 +57,7 @@ contract Fixes29CoreTest is Test {
     function test_sub_budget_released_after_full_refund() public {
         vm.prank(poster); bytes32 p = m.post(_t(address(0), R, 0));
         vm.prank(worker); m.accept(p, 0);
-        I.Terms memory t = _t(address(0), R / 2, 0); t.deadline = uint64(block.timestamp + 1 days); t.reviewWindow = 1 hours;
+        I.Terms memory t = _t(address(0), R / 2, 0); t.deadline = uint64(block.timestamp + 1 days); t.reviewWindow = 1 hours; t.escalateWindow = 1 hours; t.rulingWindow = 1 hours; t.escalateWindow = 1 hours; t.rulingWindow = 1 hours;
         vm.prank(worker); bytes32 s = m.postSub(p, t);
         vm.prank(helper); m.accept(s, 0);
         vm.prank(helper); m.deliver(s, keccak256("x"));

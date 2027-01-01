@@ -20,7 +20,7 @@ contract R2SubTrap is Test {
         vm.prank(P); bytes32 j = m.post(_t(100e6, 20e6, 10_000));
         vm.prank(W); m.accept(j, 0);
         vm.prank(W); vm.expectRevert(I.BadTerms.selector); m.postSub(j, _t(80e6, 0, 0));   // R2-8: a helper job must be reviewable before the parent's own time runs out
-        I.Terms memory c = _t(80e6, 0, 0); c.deadline = d - 1 days - 1; 
+        I.Terms memory c = _t(80e6, 0, 0); c.deadline = d - 1 days - 1; c.reviewWindow = 1 hours; c.escalateWindow = 1 hours; c.rulingWindow = 1 hours; 
         vm.prank(W); bytes32 cid = m.postSub(j, c);
         vm.prank(P); vm.expectRevert(I.SelfDeal.selector); m.accept(cid, 0);   // and the parent's poster cannot be that helper
     }

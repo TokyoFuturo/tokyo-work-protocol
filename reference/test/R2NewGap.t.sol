@@ -28,7 +28,7 @@ contract R2NewGap is Test {
     function test_1271_short_answer_is_not_an_admission() public {
         Short1271 c = new Short1271();
         I.Terms memory t = I.Terms({token: address(tok), reward: 1_000_000, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(c), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("task"), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(c), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(worker); vm.expectRevert(I.BadAdmission.selector);
         m.acceptWithAdmission(id, 0, uint64(block.timestamp + 1 hours), hex"00");
@@ -36,16 +36,16 @@ contract R2NewGap is Test {
     function test_reservation_for_a_group_member_of_the_arbiter_is_refused_at_post() public {
         Group g = new Group(); g.set(worker);
         I.Terms memory t = I.Terms({token: address(tok), reward: 1_000_000, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(g), admitter: address(0), reservedFor: worker, reservedUntil: uint64(block.timestamp + 1 days), contentHash: keccak256("task"), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(g), admitter: address(0), reservedFor: worker, reservedUntil: uint64(block.timestamp + 1 days), contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); vm.expectRevert(I.BadTerms.selector); m.post(t);
         t.reservedFor = address(0xCAFE);   // a non-member is fine
         vm.prank(poster); m.post(t);
     }
     function test_tender_winner_cannot_be_the_admitter_or_the_sink() public {
         I.Terms memory t = I.Terms({token: address(tok), reward: 1_000_000, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0xAD), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("task"), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 0, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0xAD), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);
-        MockTender td = new MockTender(); td.setContent(keccak256("task"));
+        MockTender td = new MockTender(); td.setContent(keccak256("c"));
         bytes32 ref = keccak256(abi.encode(block.chainid, address(m), id));
         td.set(poster, MockTender.Phase.Awarded, ref, address(0xAD), 100_000);
         vm.prank(poster); vm.expectRevert(I.BadTerms.selector); m.reserveFromTender(id, address(td), bytes32(uint256(1)));
@@ -112,7 +112,7 @@ contract R2NewGapTeam is Test {
     }
     function _creditForTeam() internal {
         I.Terms memory t = I.Terms({token: address(gt), reward: 100e6, bond: 0, deadline: uint64(block.timestamp + 3 days), reviewWindow: 1 days, escalateWindow: 1 days, rulingWindow: 1 days,
-            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 0, rulingLapseBps: 5_000, forfeitToPosterBps: 0, silenceBps: 10_000, arbiter: address(0), admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
         vm.prank(poster); bytes32 id = m.post(t);
         vm.prank(a); team.accept(id, 0); vm.prank(a); team.deliver(id, keccak256("w"));
         gt.setBlocked(address(team));
@@ -143,9 +143,7 @@ contract R2NewGapSale2 is HandoverBase {
         tm.mint(address(sale), PRICE);   // a stray balance that covers the extra take
         vm.startPrank(alice); idr.approve(address(sale), AG); sale.list(AG, address(tm), PRICE, uint64(block.timestamp + 1 days), address(0)); vm.stopPrank();
         bytes32 s = _snap();
-        vm.prank(bob); sale.buy(AG, s, _markets(), _keys(), PRICE);
-        assertEq(idr.ownerOf(AG), bob);
-        assertEq(sale.owed(address(tm)), 0, "only the price is written off, never the extra take");
-        assertEq(sale.claimable(address(tm), alice), 0);
+        vm.prank(bob); vm.expectRevert(IAgentSale.BadToken.selector); sale.buy(AG, s, _markets(), _keys(), PRICE);   // v0.7.2: undone, not clamped
+        assertEq(idr.ownerOf(AG), alice);
     }
 }

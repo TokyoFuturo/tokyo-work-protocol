@@ -25,7 +25,7 @@ contract FixesTest is Test {
     }
     function _t(address arbiter) internal view returns (I.Terms memory t) {
         t = I.Terms({token: address(tok), reward: R, bond: 50e6, deadline: uint64(block.timestamp + 3 days), reviewWindow: 72 hours, escalateWindow: 48 hours, rulingWindow: 7 days,
-            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: bytes32(0), parent: bytes32(0)});
+            rejectBps: 1000, rulingLapseBps: 10_000, forfeitToPosterBps: 5000, silenceBps: 10_000, arbiter: arbiter, admitter: address(0), reservedFor: address(0), reservedUntil: 0, contentHash: keccak256("c"), parent: bytes32(0)});
     }
     function _post(address arbiter) internal returns (bytes32 id) { vm.prank(poster); id = m.post(_t(arbiter)); }
 
@@ -74,17 +74,17 @@ contract FixesTest is Test {
     // funds_1: the poster cannot cut the reward under a worker who set a minimum
     function test_acceptAt_protects_worker_from_a_reward_cut() public {
         bytes32 id = _post(arb); MockTender td = new MockTender();
-        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 1);
+        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 1000);
         vm.prank(poster); m.reserveFromTender(id, address(td), 0);     // the poster's own fake tender names the worker at price 1
         vm.prank(worker); vm.expectRevert(I.RewardBelowMinimum.selector); m.acceptAt(id, 0, R);
-        vm.prank(worker); m.acceptAt(id, 0, 1);                          // with a low minimum the worker agrees to the new price
+        vm.prank(worker); m.acceptAt(id, 0, 1000);                        // with a low minimum the worker agrees to the new price
     }
     function test_admission_voucher_binds_the_reward() public {
         uint256 pk = 0xA11; I.Terms memory t = _t(arb); t.admitter = vm.addr(pk);
         vm.prank(poster); bytes32 id = m.post(t); uint64 dl = uint64(block.timestamp + 1 hours);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, m.admissionDigest(id, worker, 0, dl));   // signed at reward R
         MockTender td = new MockTender();
-        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 1);
+        td.set(poster, MockTender.Phase.Awarded, keccak256(abi.encode(block.chainid, address(m), id)), worker, 1000);
         vm.prank(poster); m.reserveFromTender(id, address(td), 0);
         vm.prank(worker); vm.expectRevert(I.BadAdmission.selector); m.acceptWithAdmission(id, 0, dl, abi.encodePacked(r, s, v));
     }
