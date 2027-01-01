@@ -48,6 +48,8 @@ contract DeployTestnet is Script {
 
     function run() external {
         Env memory e = _env();
+        console2.log("resolved config (chain, BOND_TOKEN, SINK, FEE_RECIPIENT, FEE_BPS)"); console2.log(block.chainid); console2.log(e.bondToken); console2.log(e.sink); console2.log(e.feeRecipient); console2.log(e.feeBps);
+        console2.log("IDENTITY, REPUTATION, VALIDATION, RANDOM_SOURCE, VRF_WRAPPER, AGENT_CONTROL (0x0 = not used)"); console2.log(e.identity); console2.log(e.reputation); console2.log(e.validation); console2.log(e.rnd); console2.log(e.vrfWrapper); console2.log(e.agentControl);
         vm.startBroadcast();
         (, address deployer,) = vm.readCallers();
         TokyoWork market = new TokyoWork(e.feeBps, e.feeRecipient, e.sink, e.reputation, e.identity, e.agentControl);
