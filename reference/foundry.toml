@@ -6,7 +6,7 @@ test = "test"
 solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
-optimizer_runs = 200
+optimizer_runs = 1
 via_ir = true   # without it TokyoWork is over the 24,576 byte deploy limit
 remappings = ["forge-std/=lib/forge-std/src/"]
 
