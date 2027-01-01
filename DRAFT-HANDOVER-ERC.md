@@ -8,7 +8,7 @@ status: Draft
 type: Standards Track
 category: ERC
 created: <date of submission>
-requires: 165, 721, 2981, 8004, 8217
+requires: 20, 165, 721, 8004, 8217
 ---
 
 
@@ -31,11 +31,13 @@ The key words MUST, MUST NOT, SHOULD and MAY are to be interpreted as in RFC 211
 
 ### 1. Controller
 
-An **agent** is an ERC-8004 agent id. Its **control token** is found by asking the ERC-8217 singleton `bindingOf(agentId)` with a gas cap, and the answer is read as follows. Any other outcome than these three is "unsupported":
+An **agent** is an ERC-8004 agent id. Its **control token** is found in two reads, both with a gas cap. First the ERC-8004 metadata record `agent-binding` (ERC-8217: exactly the 20-byte address of the canonical binding contract) is read with `getMetadata(agentId, "agent-binding")`: a record that cannot be read cleanly, or that holds anything other than the configured singleton's address (another binding contract, or a value that is not 20 bytes), makes the agent **unsupported** (it is bound somewhere this version does not read and must not look unbound); no record, or a record naming the singleton, goes on. Then the singleton is asked `bindingOf(agentId)` and the answer is read as follows. Any other outcome than these three is "unsupported":
 
 1. The call succeeds and returns exactly 96 bytes (a struct of `standard`, `boundAddress`, `tokenId`) whose `standard` is `0` (ERC-721) and whose `boundAddress` word is a clean address (high 96 bits zero): the control token is `(boundAddress, tokenId)`.
-2. The call reverts with exactly the error `UnknownAgent(uint256)` (selector check), or there is no code at the singleton (or none is configured): the agent is **unbound** and the control token is the ERC-8004 agent token itself.
-3. Everything else is **unsupported**: a standard other than ERC-721, an answer of any other length, a dirty address word, any other revert, running out of gas, or no answer. In particular a failed or starved read MUST NOT be read as "unbound".
+2. The call reverts with exactly the error `UnknownAgent(uint256)` carrying **this agent's id** (selector and id are both checked; an `UnknownAgent` for another id is unsupported) and the record does not name the singleton (a record that names it while the singleton says "unknown" is inconsistent and unsupported), or there is no code at the singleton (or none is configured): the agent is **unbound** and the control token is the ERC-8004 agent token itself. A binding that names the agent's own ERC-8004 token (`boundAddress` the registry, `tokenId` the agent id) is a binding like any other: it resolves to the same control token, but it is a registration and keeps its binding hash (section 4).
+3. Everything else is **unsupported**: a standard other than ERC-721, an answer of any other length, a dirty address word, any other revert (including `UnknownAgent` for another id), running out of gas, or no answer. In particular a failed or starved read MUST NOT be read as "unbound".
+
+The record is used only to refuse, never to admit: a singleton that answers for an agent whose record is absent is still read (ERC-8217 requires the record, so that state means a non-compliant deployment, which the operator of this control contract chose to trust by configuring it). Only the first 96 bytes of the record answer are copied, so a long value costs nothing.
 
 For an unsupported agent `controlToken` reverts (`Unsupported`), `controllerOf` returns `address(0)`, `isOperator` is false, `epochOf` returns the last recorded epoch, and `sync` reverts `Unreadable`. The **controller** is `ownerOf(tokenId)` of the control token, read live with a gas cap: the answer MUST be exactly 32 bytes, the high 96 bits MUST be zero and the owner MUST NOT be `address(0)`; otherwise the controller reads as `address(0)`, and `address(0)` can never grant anything.
 
@@ -53,7 +55,7 @@ The controller MAY grant an operator for a `scope` (`bytes32`, application-defin
 
 `snapshotOf(agentId, markets[], metadataKeys[])` is the hash `keccak256(abi.encode(who, state, work, listing))` of four 32-byte hashes, each defined exactly as follows (an implementation that hashes differently is not conforming, because a buyer's client must be able to compute the same value off chain):
 
-- `who = keccak256(abi.encode(chainid, sale, agentId, nft, tokenId, controller, agentTokenOwner, bindingHash))`: the sale contract, the control token's contract and id (zero for an unsupported agent), the controller (zero if unreadable), the current owner of the ERC-8004 token, and `bindingHash`, the ERC-8217 singleton's `bindingHashOf(agentId)` (zero if there is no singleton, the agent is unbound or the call fails), so a buyer also pins the exact registration and not only the token it resolves to.
+- `who = keccak256(abi.encode(chainid, sale, agentId, nft, tokenId, controller, agentTokenOwner, bindingHash))`: the sale contract, the control token's contract and id (zero for an unsupported agent), the controller (zero if unreadable), the current owner of the ERC-8004 token, and `bindingHash`, the ERC-8217 singleton's `bindingHashOf(agentId)` (zero if there is no singleton or the singleton reverts exactly `UnknownAgent(agentId)`, that is, the agent is unbound; an agent bound to its own ERC-8004 token keeps the hash), so a buyer also pins the exact registration and not only the token it resolves to. Any other failure of the call (another revert, running out of gas, a short answer) MUST make `snapshotOf`, `list` and `buy` revert (`BadListing`): a hash that cannot be read cannot be vouched for, and must not hash like "no registration".
 - `state = keccak256(abi.encode(epoch, operatorChanges, agentWallet, uriHash, metaHash))`: `agentWallet` is the ERC-8004 `getAgentWallet` (zero if the call fails); `uriHash = keccak256(returndata of tokenURI(agentId))`; `metaHash` starts at `0x00` and, for each listed key in order, becomes `keccak256(abi.encode(metaHash, key, keccak256(returndata of getMetadata(agentId, key))))`. A `tokenURI` or `getMetadata` call that fails MUST make the function revert (`BadListing`): a value that cannot be read cannot be vouched for. Metadata keys the buyer did not list are not covered.
 - `work = keccak256(abi.encode(markets, open, detached))`, where `open[i]` is `openJobsOf(agentId)` and `detached[i]` is `detachedCountOf(agentId)` of `markets[i]`. `detachedCountOf` is a count that only goes up: every time the market moves a job off the agent (`detachAgent`) it adds one. It is in the snapshot because a job can leave the open count after the buyer looked (for example when an operator grant has run out and the seller detaches the job), and the open count alone would then look unchanged. A market that cannot answer either call MUST make the call revert (`OpenJobs` or `BadListing`): an unanswered market is not vouched for.
 - `listing = keccak256(abi.encode(seller, token, price, expiresAt, onlyBuyer))` of the live listing (all zero if none).
@@ -167,6 +169,10 @@ interface IAgentSale {
 }
 ```
 
+### 8. Deployment interface of the reference contracts
+
+The reference `AgentSale` reads three more things from the control contract it is built with, beyond `IAgentControl`: `identity() returns (address)` (the ERC-8004 registry; the sale checks at construction that it equals its own), `binding8217() returns (address)` (the ERC-8217 singleton, or zero) and ERC-165 `supportsInterface(bytes4)`. A control contract that wants to be sold through the reference sale MUST expose them. They are not part of the normative `IAgentControl` interface because another control design might read identity and binding differently. Revoking a grant that does not exist is a silent no-op: it emits nothing and does not change `operatorChanges` (code and text agree).
+
 ## Rationale
 
 - **The record belongs to the agent id; the NFT carries control.** This matches ERC-8004, keeps resale value, and lets a reader weigh a history by epoch (using `epochAt` at the time of each job). The strongest argument against it is that the operator who earned a good record can leave with the keys, so a buyer inherits a score they did not earn. This draft does not hide that: it makes the boundary visible and checkable instead of removing it. Free minting of new agent ids limits what any rule can achieve.
@@ -183,7 +189,7 @@ Works with any ERC-8004 registry and, optionally, an ERC-8217 singleton. An agen
 
 ## Test Cases
 
-`reference/test/`: `AgentHandover.t.sol` (36 tests: epochs and history, operator death on sale and no revival on return, ERC-8217 control resolution and fallback, unsupported bindings, unreadable tokens, the sale happy path, late operator grant, wallet change or new job, work in flight, listing guards, stale listings, revoked approval, blocked-seller credit, fee-on-transfer refusal, reentrancy through the payment token, conservation fuzz); `V02.t.sol` (fail-closed `sync` on bad bindings, a dirty owner word and gas starvation, ETH sales including a seller that cannot receive ETH, the two-token sale of a bound agent, controller and operator acceptance in the work market); `Killers.t.sol`, `GasPaths.t.sol` and `HandoverInvariant.t.sol` (boundaries a mutation run showed were unpinned, gas bounds, and stateful invariants).
+`reference/test/`: `AgentHandover.t.sol` (36 tests: epochs and history, operator death on sale and no revival on return, ERC-8217 control resolution and fallback, unsupported bindings, unreadable tokens, the sale happy path, late operator grant, wallet change or new job, work in flight, listing guards, stale listings, revoked approval, blocked-seller credit, fee-on-transfer refusal, reentrancy through the payment token, conservation fuzz); `V02.t.sol` (fail-closed `sync` on bad bindings, a dirty owner word and gas starvation, ETH sales including a seller that cannot receive ETH, the two-token sale of a bound agent, controller and operator acceptance in the work market); `Killers.t.sol`, `GasPaths.t.sol` and `HandoverInvariant.t.sol` (boundaries a mutation run showed were unpinned, gas bounds, and stateful invariants); `V072.t.sol` (`V072BindingTest`, 11 tests: the `agent-binding` record, `UnknownAgent` with another id, an agent bound to its own token, an unreadable binding hash).
 
 ## Reference Implementation
 
@@ -205,14 +211,18 @@ Works with any ERC-8004 registry and, optionally, an ERC-8217 singleton. An agen
 - **Hostile NFT or binding contracts.** The controller is read with gas-capped static calls and treated as untrusted data. A seller-chosen control token that lies in `ownerOf` can make a listing meaningless; buyers SHOULD check which contracts a listing refers to.
 - **Griefing.** An agent bound under an unsupported standard has no controller in this version: nobody can grant operators or list it, and `isOperator` is false. Only someone able to create that binding can cause this. A binding contract that reverts for a reason other than `UnknownAgent` has the same effect and is never treated as "unbound".
 - **A seller who lists fewer markets than exist** gets a snapshot that vouches for less; the buyer's client chooses the list. Hostile or very slow `tokenURI` or `getMetadata` implementations make a sale revert; they cannot make it succeed with a wrong value.
-- **Royalties.** The reference pays the seller the full price and ignores any [ERC-2981](./eip-2981.md) royalty on the NFT; a market that must honor one needs a different sale contract.
+- **Royalties.** The reference pays the seller the full price and ignores any on-chain royalty scheme for the NFT; a market that must honor one needs a different sale contract.
 - **Reputation.** Nothing here makes a record trustworthy; it makes the change of control visible.
 
-## Copyright
+## Changes in v0.7.2 (outside reports, 31 Dec)
 
-Copyright and related rights waived via [CC0](../LICENSE.md).
+- **`agent-binding` record.** The control contract reads the ERC-8004 metadata record `agent-binding` before it trusts the singleton. A record that names another contract, is not 20 bytes, cannot be read, or names the singleton while the singleton says "unknown", makes the agent unsupported instead of unbound. A missing record still lets the configured singleton be read.
+- **`UnknownAgent` carries the id.** Only `UnknownAgent(uint256)` for the same agent id means "unbound"; the same error for another id is unsupported.
+- **Bound to its own token.** An agent bound to its own ERC-8004 token keeps its binding hash in the snapshot (it was dropped to zero in v0.7.1 because the control token looked the same as for an unbound agent).
+- **Unreadable binding hash.** `list`, `snapshotOf` and `buy` revert `BadListing` when `bindingHashOf` fails for any reason other than `UnknownAgent(agentId)`.
+- Revoking a grant that does not exist stays a silent no-op (code and text agree). Section 8 lists the functions the reference sale reads from its control contract.
 
-## Notes added in v0.7 (from outside reports)
+## Changes in v0.7 (from outside reports)
 
 - After the seller is paid, the sale checks the control token, its holder and (for a bound agent) the ERC-8004 owner again; any difference reverts the whole sale as `Stale`.
 - `cancel` syncs control first, so a stale operator grant cannot be revived by an A to B to A transfer around a cancel.
@@ -220,8 +230,12 @@ Copyright and related rights waived via [CC0](../LICENSE.md).
 - Token handling mirrors the work market: balances are judged by their change, short or odd balance answers revert as `BadToken`, and an NFT contract cannot be a price token.
 - The sale and its control contract must name the same identity registry.
 - The zero address cannot be granted as an operator (`BadOperator`) and is never reported as one; a binding to the zero address controls nothing (`controlToken` reverts `Unsupported`); revoking a grant that does not exist emits nothing and does not change `operatorChanges`; `isOperator` reads the controller once, so two reads under a gas cap cannot disagree.
-- `bindingHash` in the snapshot is zero for an unbound agent, whatever the ERC-8217 singleton answers.
+- (Superseded in v0.7.2, see below.) `bindingHash` was zero for an unbound agent whatever the singleton answered.
 - `list` refuses a bound agent whose ERC-8004 token is not with the seller (`AgentTokenNotWithSeller`), so a listing that could never be bought cannot exist. An approval answer that is not a clean address word counts as "not approved" and falls through to approval-for-all.
 - If the price token answers a payout with an odd reply and its balance then cannot be read, the sale reverts (`BadToken`) instead of guessing whether the money left. A credit cannot be withdrawn to the sale itself or to the zero address.
 - **What the snapshot does not pin:** the `tokenURI` of a bound control NFT (the ERC-8004 token's URI and the listed metadata keys are pinned); a job accepted and finished between the buyer's read and the buy (the open-job count is unchanged, so the snapshot still matches); and the gas behaviour of the price token, the control NFT and the registry, which are external calls the buyer trusts.
 - The control registry the sale uses must expose `identity()` (checked at construction) and `binding8217()`; neither is in the normative `IAgentControl` interface.
+
+## Copyright
+
+Copyright and related rights waived via [CC0](../LICENSE.md).
