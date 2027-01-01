@@ -71,6 +71,7 @@ contract AgentSale is IAgentSale {
     /// @dev Hash of the ERC-8004 metadata values for the keys the buyer cares about (`getMetadata(uint256,string)`).
     function _metaHash(uint256 agentId, string[] calldata keys) internal view returns (bytes32 h) {
         for (uint256 i; i < keys.length; i++) {
+            if (keccak256(bytes(keys[i])) == keccak256("agentWallet")) revert BadListing();   // the ERC-8004 registry clears this reserved key on every transfer, so a buyer pinning it could never complete a purchase: the wallet is read on its own (`_wallet`)
             (bool ok, bytes memory r) = identity.staticcall{gas: 1_000_000}(abi.encodeWithSignature("getMetadata(uint256,string)", agentId, keys[i]));
             if (!ok) revert BadListing();   // same rule as the URI: a value that cannot be read cannot be vouched for
             h = keccak256(abi.encode(h, keys[i], keccak256(r)));

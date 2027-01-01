@@ -15,6 +15,8 @@ contract AgentControl is IAgentControl {
     struct Grant { uint64 epoch; uint64 expiresAt; }
     mapping(uint256 => mapping(address => mapping(bytes32 => Grant))) private _grants;
     mapping(uint256 => uint256) private _opChanges;
+    mapping(uint256 => bool) private _elsewhere;   // a one-way latch: the record was once seen naming another binding contract, so an erased record never again means "unbound"
+    event BoundElsewhere(uint256 indexed agentId);
 
     constructor(address identity_, address binding8217_) { if (identity_ == address(0)) revert Unsupported(); identity = identity_; binding8217 = binding8217_; }
 
@@ -25,7 +27,7 @@ contract AgentControl is IAgentControl {
         if (!ok) revert Unsupported();
     }
 
-    /// @dev The ERC-8004 metadata record `agent-binding` (ERC-8217: exactly the 20-byte address of the canonical binding contract). 0 = cannot be read cleanly, or it holds something other than this singleton's address (the agent is bound elsewhere or the record is malformed); 1 = no record; 2 = the record names this singleton.
+    /// @dev The ERC-8004 metadata record `agent-binding` (ERC-8217: exactly the 20-byte address of the canonical binding contract). 0 = cannot be read cleanly or is malformed; 1 = no record; 2 = the record names this singleton; 3 = the record is a clean 20-byte address of another contract (the agent is bound elsewhere).
     ///      Only the first 96 bytes of the answer are copied, so a long record costs nothing.
     function _record(uint256 agentId) internal view returns (uint8) {
         bytes memory cd = abi.encodeWithSignature("getMetadata(uint256,string)", agentId, "agent-binding");
@@ -33,7 +35,8 @@ contract AgentControl is IAgentControl {
         assembly { ok := staticcall(150000, idr, add(cd, 32), mload(cd), add(out, 32), 96) n := returndatasize() off := mload(add(out, 32)) len := mload(add(out, 64)) v := mload(add(out, 96)) }
         if (!ok || n < 64 || off != 0x20) return 0;
         if (len == 0) return 1;
-        return (len == 20 && n >= 96 && (v >> 96) == uint256(uint160(binding8217))) ? 2 : 0;
+        if (len != 20 || n < 96 || (v >> 96) == 0) return 0;
+        return (v >> 96) == uint256(uint160(binding8217)) ? 2 : 3;
     }
 
     /// @dev Resolves the control token. `bindingOf(uint256)` returns `(uint8 standard, address boundAddress, uint256 tokenId)`, a static struct: exactly 96 bytes with clean words.
@@ -45,10 +48,8 @@ contract AgentControl is IAgentControl {
     ///      A singleton that answers while the record is absent is still read (a non-compliant deployment, trusted as the configured singleton); the record is only used to refuse, never to admit.
     function _tryResolve(uint256 agentId) internal view returns (bool ok, address nft, uint256 tokenId) {
         if (binding8217 != address(0) && binding8217.code.length != 0) {
-            uint8 rec = _record(agentId);
-            if (rec == 0) return (false, address(0), 0);
             (bool s_, bytes memory r) = binding8217.staticcall{gas: 100_000}(abi.encodeWithSignature("bindingOf(uint256)", agentId));
-            if (s_) {
+            if (s_) {   // the singleton answered: it decides, whatever the ERC-8004 record says (the record is writable by the agent token's owner, who must not be able to switch a controller off)
                 if (r.length != 96) return (false, address(0), 0);
                 uint256 std = uint256(bytes32(r)); uint256 bound; uint256 tid;
                 assembly { bound := mload(add(r, 64)) tid := mload(add(r, 96)) }
@@ -56,7 +57,8 @@ contract AgentControl is IAgentControl {
                 return (false, address(0), 0);
             }
             uint256 eid; if (r.length == 36) assembly { eid := mload(add(r, 36)) }
-            if (!(r.length == 36 && bytes4(r) == bytes4(keccak256("UnknownAgent(uint256)")) && eid == agentId) || rec == 2) return (false, address(0), 0);
+            if (!(r.length == 36 && bytes4(r) == bytes4(keccak256("UnknownAgent(uint256)")) && eid == agentId)) return (false, address(0), 0);
+            if (_record(agentId) != 1 || _elsewhere[agentId]) return (false, address(0), 0);   // unbound here: the record may only refuse (it names another contract, or is unreadable or malformed)
         }
         return (true, identity, agentId);
     }
@@ -100,6 +102,12 @@ contract AgentControl is IAgentControl {
         uint256 lo; uint256 hi = ts.length;                  // binary search: the number of recorded changes at or before t
         while (lo < hi) { uint256 mid = (lo + hi) / 2; if (ts[mid] <= t) lo = mid + 1; else hi = mid; }
         return uint64(lo);      // 0 = before the first recorded epoch
+    }
+
+    /// @notice Anyone: if the ERC-8004 record `agent-binding` names another binding contract right now, remember it for good. Afterwards an erased record never makes this agent look unbound here, so the owner of the ERC-8004 token cannot regain control by erasing the record after it was seen. Call it for any agent that is bound through a contract other than this chain's ERC-8217 singleton; it costs one read. It cannot be undone and it never blocks an agent that is bound through the singleton.
+    function observe(uint256 agentId) external returns (bool) {
+        if (!_elsewhere[agentId] && binding8217 != address(0) && _record(agentId) == 3) { _elsewhere[agentId] = true; emit BoundElsewhere(agentId); }
+        return _elsewhere[agentId];
     }
 
     function sync(uint256 agentId) public returns (uint64) {

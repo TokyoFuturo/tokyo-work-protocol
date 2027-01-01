@@ -42,7 +42,7 @@ contract Erc8183ReadAdapter {
         j.evaluator = t.status == ITokyoWork.Status.Disputed && t.terms.arbiter != address(0) ? t.terms.arbiter : t.poster;   // while a rejection is disputed only the arbiter can decide
         j.description = _hex(t.terms.contentHash);
         j.budget = t.terms.reward;
-        if (t.status == ITokyoWork.Status.Rejected && market.workerBpsOf(id) > 0) j.budget = (t.terms.reward * market.workerBpsOf(id)) / 10_000;   // a partial payout is reported as what the worker was paid, not as the full reward
+        if (t.status == ITokyoWork.Status.Rejected && market.workerBpsOf(id) > 0) j.budget = (t.terms.reward * market.workerBpsOf(id) + (market.outcomeOf(id) == ITokyoWork.Outcome.Silence ? 9_999 : 0)) / 10_000;   // a partial payout is reported as what the worker was paid, not as the full reward
         // TWP refunds only an Open or Active job, and only when timestamp > deadline, so ERC-8183's ">= expiredAt" is deadline + 1; a delivered job never refunds the poster after the deadline, so its expiredAt is "never"
         bool decided = t.status == ITokyoWork.Status.Delivered || t.status == ITokyoWork.Status.RejectPending || t.status == ITokyoWork.Status.Disputed;
         (uint64 at,) = market.nextTimeout(id);
