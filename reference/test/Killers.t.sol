@@ -150,8 +150,8 @@ contract KillersWork is Test {
         I.Terms memory tm = _terms(address(t), address(0), 1000e6, 0);
         vm.startPrank(poster); bytes32 a = m2.post(tm); bytes32 b = m2.post(tm); vm.stopPrank();
         vm.startPrank(worker); m2.accept(a, 7); m2.accept(b, 0); m2.deliver(a, keccak256("a")); m2.deliver(b, keccak256("b")); vm.stopPrank();
-        rr.arm(address(m2), b); vm.warp(block.timestamp + 72 hours);
-        m2.claimAfterSilence(a);
+        rr.arm(address(m2), b);
+        vm.prank(poster); m2.approve(a);   // v0.7.3: a silence settlement writes no mark, so the callback is reached through an approval
         assertTrue(rr.tried(), "callback happened"); assertFalse(rr.lastOk(), "re-entrant settle must fail");
         assertEq(uint8(m2.statusOf(b)), uint8(I.Status.Delivered));
     }

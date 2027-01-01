@@ -64,10 +64,10 @@ contract V072Test is Test {
         assertEq(m.workerBpsOf(id), 10_000, "the share actually paid");
         assertEq(reg.n(), 0, "no +100 'paid' for a partial silence term");
     }
-    function test_1_silence_at_10000_is_still_Paid_and_marked() public {
+    function test_1_silence_at_10000_is_still_Paid_but_writes_no_mark_v073() public {
         bytes32 id = _delivered(_t(1000, 10_000), 5);
         vm.warp(block.timestamp + 72 hours); m.claimAfterSilence(id);
-        assertEq(uint8(m.statusOf(id)), uint8(I.Status.Paid)); assertEq(reg.n(), 1);
+        assertEq(uint8(m.statusOf(id)), uint8(I.Status.Paid)); assertEq(reg.n(), 0, "v0.7.3: silence is never written as paid");
     }
 
     // ---- 2 over-debit
@@ -394,10 +394,10 @@ contract V072BindingTest is HandoverBase {
         assertEq(ctl.controllerOf(AG), alice, "record names the singleton");
         assertEq(ctl.controllerOf(8), address(0), "agent 8 does not exist: unbound reads the agent token, which has no owner");
     }
-    function test_13a_a_record_naming_another_contract_is_unsupported_even_if_the_singleton_also_answers() public {
+    function test_13a_the_singleton_decides_even_when_the_record_names_another_contract_v073() public {
         master.mint(alice, 99); bind.set(AG, 0, address(master), 99);
-        _record(address(0xBEEF));   // the agent says its binding lives elsewhere: this singleton's answer is not the binding
-        assertEq(ctl.controllerOf(AG), address(0));
+        _record(address(0xBEEF));   // the record is writable by the agent token's owner: it must not switch off a controller the singleton names
+        assertEq(ctl.controllerOf(AG), alice);
     }
     function test_13b_UnknownAgent_carrying_another_agent_id_is_unsupported() public {
         AgentControl c2 = new AgentControl(address(idr), address(new WrongIdBinding()));

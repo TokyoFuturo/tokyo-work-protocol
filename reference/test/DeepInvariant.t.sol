@@ -237,7 +237,7 @@ contract DeepInvariantTest is Test {
             uint256 n;
             for (uint256 i; i < h.idCount(); i++) {
                 I.Job memory j = m.getJob(h.ids(i));
-                if (j.agentId == a && j.status >= I.Status.Active && j.status <= I.Status.Disputed) n++;
+                if (j.agentId == a && ((j.status >= I.Status.Active && j.status <= I.Status.Disputed) || m.feedbackDue(h.ids(i)) != 0)) n++;   // v0.7.3: a mark that failed to write still counts as open
             }
             assertEq(m.openJobsOf(a), n);
         }
