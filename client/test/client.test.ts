@@ -45,7 +45,7 @@ const mk = () => new TokyoWorkClient({ market, chainId: 31337, arbiter, reader: 
 test("a job goes post -> accept -> deliver -> approve using only unsigned transactions from the client", async () => {
   const c = mk(); const id = await c.nextId(poster.address);
   const reward = 1_000_000n; const deadline = BigInt(Math.floor(Date.now() / 1000) + 86400 * 5);
-  await send(poster, c.approveToken(token, market, reward));
+  await send(poster, c.approveToken(token, market, reward, reward));
   await send(poster, c.post(TokyoWorkClient.terms({ token, reward, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, contentHash: keccak256(toHex("job text")) })));
   assert.equal(await c.statusOf(id), "Open");
   await send(worker, c.accept(id)); assert.equal(await c.statusOf(id), "Active");
@@ -59,7 +59,7 @@ test("a job goes post -> accept -> deliver -> approve using only unsigned transa
 
 test("silence: the exit the MCP settle tool points at is the right one, and anyone can send it", async () => {
   const c = mk(); const id = await c.nextId(poster.address);
-  await send(poster, c.approveToken(token, market, 1_000_000n));
+  await send(poster, c.approveToken(token, market, 1_000_000n, 1_000_000n));
   await send(poster, c.post(TokyoWorkClient.terms({ token, reward: 1_000_000n, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, contentHash: keccak256(toHex("silent")) })));
   await send(worker, c.accept(id)); await send(worker, c.deliver(id, keccak256(toHex("w"))));
   const early = (await callTool(c, "twp_settle", { id })) as any; assert.equal(early.due, false);       // nextTimeout names claimAfterSilence, but its time has not come
@@ -73,7 +73,7 @@ test("silence: the exit the MCP settle tool points at is the right one, and anyo
 
 test("reject, dispute, and the jury commitment hash from the client equals the contract's", async () => {
   const c = mk(); const id = await c.nextId(poster.address);
-  await send(poster, c.approveToken(token, market, 1_000_000n));
+  await send(poster, c.approveToken(token, market, 1_000_000n, 1_000_000n));
   await send(poster, c.post(TokyoWorkClient.terms({ token, reward: 1_000_000n, deadline: (await pub.getBlock()).timestamp + 20n * 86400n, rulingWindow: 5 * 86400, rulingLapseBps: 5000, arbiter, contentHash: keccak256(toHex("disputed")) })));
   await send(worker, c.accept(id)); await send(worker, c.deliver(id, keccak256(toHex("w"))));
   await send(poster, c.reject(id, keccak256(toHex("why")))); await send(worker, c.dispute(id));
@@ -90,7 +90,7 @@ test("every tool rejects malformed arguments and every write tool returns an uns
   await assert.rejects(() => callTool(c, "twp_approve", { id: "0x12" }));
   await assert.rejects(() => callTool(c, "twp_approve", { id: "0x" + "11".repeat(32), extra: 1 }));
   await assert.rejects(() => callTool(c, "nope", {}));
-  const r = (await callTool(c, "twp_approve", { id: "0x" + "11".repeat(32) })) as any;
+  const r = (await callTool(new TokyoWorkClient({ market, chainId: 31337 }), "twp_approve", { id: "0x" + "11".repeat(32), unsafe: true })) as any;
   assert.deepEqual(Object.keys(r).sort(), ["chainId", "data", "description", "to", "value"]); assert.equal(r.value, "0");
   assert.ok(tools.every((t) => t.name.startsWith("twp_") && t.description.length > 10));
 });
@@ -102,14 +102,25 @@ test("the client source holds no key, signs nothing and sends nothing", () => {
   }
 });
 
-test("approvals go only to the configured market or arbiter, never unlimited", () => {
+test("approvals go only to the configured market or arbiter, and only up to a job-sized cap", async () => {
   const c = mk();
-  assert.throws(() => c.approveToken(token, "0x000000000000000000000000000000000000dEaD", 1n), /refused/);
-  assert.throws(() => c.approveToken(token, market, (1n << 256n) - 1n), /refused/);
-  assert.throws(() => c.approveToken(token, market, 1n << 128n), /refused/);
-  assert.throws(() => c.approveToken(token, market, 1n << 200n), /refused/);
-  assert.equal(c.approveToken(token, market, (1n << 128n) - 1n).to, token);
-  assert.equal(c.approveToken(token, arbiter, 1n).to, token);
+  assert.throws(() => c.approveToken(token, "0x000000000000000000000000000000000000dEaD", 1n, 1n), /refused/);
+  assert.throws(() => c.approveToken(token, market, (1n << 256n) - 1n, 1_000_000n), /job-sized cap/);
+  assert.throws(() => c.approveToken(token, market, 1_000_001n, 1_000_000n), /job-sized cap/);
+  const ok = c.approveToken(token, market, 1_000_000n, 1_000_000n);
+  assert.equal(ok.to, token); assert.ok(ok.description.includes(token) && ok.description.includes("1000000 raw base units"));
+  assert.equal(c.approveToken(token, arbiter, 1n, 1n).to, token);
+  // approveForPost: reward + fee (fee read from the market); approveForAccept: the job's bond in the job's token
+  const fee = BigInt((await pub.readContract({ address: market, abi: tokyoWorkAbi, functionName: "feeBps" })) as number);
+  const p = await c.approveForPost(token, 1_000_000n);
+  const amt = (d: Hex) => decodeFunctionData({ abi: [{ type: "function", name: "approve", stateMutability: "nonpayable", inputs: [{ name: "s", type: "address" }, { name: "a", type: "uint256" }], outputs: [{ type: "bool" }] }], data: d }).args![1] as bigint;
+  assert.equal(amt(p.data), 1_000_000n + (1_000_000n * fee) / 10_000n);
+  const id = await c.nextId(poster.address);
+  await send(poster, c.approveToken(token, market, 1_000_000n, 1_000_000n));
+  await send(poster, c.post(TokyoWorkClient.terms({ token, reward: 1_000_000n, bond: 40_000n, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, contentHash: keccak256(toHex("appr")) })));
+  const ac = await c.approveForAccept(id); assert.equal(amt(ac.data), 40_000n); assert.equal(ac.to.toLowerCase(), token.toLowerCase()); assert.ok(ac.description.includes("bond"));
+  const viaTool = (await callTool(c, "twp_approve_token", { purpose: "accept", id })) as any; assert.equal(BigInt(amt(viaTool.data)), 40_000n);
+  await assert.rejects(() => callTool(c, "twp_approve_token", { purpose: "post", token, reward: "5", amount: "1" }), /unexpected/);  // no free-form amount
 });
 
 test("post describes every value-moving field, including arbiter, admitter and reservation", () => {
@@ -123,29 +134,60 @@ test("post describes every value-moving field, including arbiter, admitter and r
 test("accept/approve described: read the live job, enforce maxBond and expectedTermsHash, MCP uses them with a reader", async () => {
   const c = mk(); const id = await c.nextId(poster.address);
   const t = TokyoWorkClient.terms({ token, reward: 1_000_000n, bond: 50_000n, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, contentHash: keccak256(toHex("described")) });
-  await send(poster, c.approveToken(token, market, 2_000_000n)); await send(poster, c.post(t));
+  await send(poster, c.approveToken(token, market, 2_000_000n, 2_000_000n)); await send(poster, c.post(t));
   const job = (await c.getJob(id)) as any; assert.equal(termsHashOf(job.terms), termsHashOf(t));
   const d = (await c.acceptDescribed(id)).description.toLowerCase();
   for (const need of [id, `poster=${poster.address}`, `token=${token}`, "reward=1000000", "bond=50000", "arbiter=", "admitter=", "deadline="]) assert.ok(d.includes(need.toLowerCase()), `missing ${need}`);
   await assert.rejects(() => c.acceptDescribed(id, 0n, { maxBond: 49_999n }), /maxBond/);
   await assert.rejects(() => c.acceptDescribed(id, 0n, { expectedTermsHash: keccak256(toHex("other")) }), /terms hash/);
   const ok = await c.acceptDescribed(id, 0n, { maxBond: 50_000n, expectedTermsHash: termsHashOf(t) });
-  assert.equal(decodeFunctionData({ abi: tokyoWorkAbi, data: ok.data }).functionName, "accept");
-  assert.equal(decodeFunctionData({ abi: tokyoWorkAbi, data: (await c.acceptDescribed(id, 0n, { minReward: 1n })).data }).functionName, "acceptAt");
+  // the reward is ALWAYS bound: acceptAt with max(minReward, live reward), never plain accept
+  for (const tx of [ok, await c.acceptDescribed(id, 0n, { minReward: 1n })]) { const dd = decodeFunctionData({ abi: tokyoWorkAbi, data: tx.data }); assert.equal(dd.functionName, "acceptAt"); assert.equal(dd.args![2], 1_000_000n); }
+  assert.equal(decodeFunctionData({ abi: tokyoWorkAbi, data: (await c.acceptDescribed(id, 0n, { minReward: 2_000_000n })).data }).args![2], 2_000_000n);
+  const full = ok.description; for (const need of [describeTerms(t), "status=Open", `market=${market}`, "chainId=31337", "agentId=0"]) assert.ok(full.toLowerCase().includes(need.toLowerCase()), `missing ${need}`);
   const viaTool = (await callTool(c, "twp_accept", { id, maxBond: "50000" })) as any; assert.ok(viaTool.description.includes("bond=50000"));
   await assert.rejects(() => callTool(c, "twp_accept", { id, maxBond: "1" }), /maxBond/);
   const noReader = new TokyoWorkClient({ market, chainId: 31337 });
-  assert.equal(((await callTool(noReader, "twp_accept", { id })) as any).description, `Accept job ${id}`);
+  await assert.rejects(() => callTool(noReader, "twp_accept", { id }), /unsafe/);                      // no reader: refuse unless unsafe
+  await assert.rejects(() => callTool(noReader, "twp_approve", { id }), /unsafe/);
+  assert.equal(((await callTool(noReader, "twp_accept", { id, unsafe: true })) as any).description, `Accept job ${id}`);
   await assert.rejects(() => callTool(noReader, "twp_accept", { id, maxBond: "1" }), /reader/);
-  await send(worker, c.approveToken(token, market, 50_000n)); await send(worker, ok); await send(worker, c.deliver(id, keccak256(toHex("w"))));
-  assert.ok(((await callTool(c, "twp_approve", { id })) as any).description.includes("reward=1000000"));
-  assert.equal(((await callTool(noReader, "twp_approve", { id })) as any).description, `Approve and pay job ${id}`);
+  await send(worker, c.approveToken(token, market, 50_000n, 50_000n)); await send(worker, ok); await send(worker, c.deliver(id, keccak256(toHex("w"))));
+  const ap = ((await callTool(c, "twp_approve", { id })) as any).description;
+  assert.ok(ap.includes("reward=1000000") && ap.includes("status=Delivered") && ap.includes(`deliverable=${keccak256(toHex("w"))}`) && ap.toLowerCase().includes(describeTerms(t).toLowerCase()));
+  assert.equal(((await callTool(noReader, "twp_approve", { id, unsafe: true })) as any).description, `Approve and pay job ${id}`);
   assert.ok((await c.approveDescribed(id)).description.toLowerCase().includes(`worker=${worker.address}`.toLowerCase()));
+});
+
+test("described calls refuse a job in the wrong state (accept needs Open, approve needs Delivered)", async () => {
+  const c = mk(); const id = await c.nextId(poster.address);
+  await send(poster, c.approveToken(token, market, 1_000_000n, 1_000_000n));
+  await send(poster, c.post(TokyoWorkClient.terms({ token, reward: 1_000_000n, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, contentHash: keccak256(toHex("state")) })));
+  await assert.rejects(() => c.approveDescribed(id), /not Delivered/);                                  // Open
+  await send(worker, c.accept(id));
+  await assert.rejects(() => c.acceptDescribed(id), /not Open/);                                        // Active
+  await assert.rejects(() => c.approveDescribed(id), /not Delivered/);
+});
+
+test("the reader must be on the configured chain", async () => {
+  const wrong = new TokyoWorkClient({ market, chainId: 1, reader: pub as any });
+  await assert.rejects(() => wrong.statusOf(("0x" + "11".repeat(32)) as Hex), /chain 31337.*chain 1|chain 1/);
+  await assert.rejects(() => wrong.approveForPost(token, 1_000_000n), /refused: the reader is on chain/);
+});
+
+test("post with a parent goes to postSub (the market's post() reverts for a parent)", async () => {
+  const c = mk(); const parent = ("0x" + "22".repeat(32)) as Hex;
+  const tx = c.post(TokyoWorkClient.terms({ token, reward: 5n, deadline: 99n, parent, contentHash: keccak256(toHex("sub")) }));
+  const dd = decodeFunctionData({ abi: tokyoWorkAbi, data: tx.data }); assert.equal(dd.functionName, "postSub"); assert.equal(dd.args![0], parent);
+  assert.ok(tx.description.includes(`parent=${parent}`));
+  const viaTool = (await callTool(c, "twp_post", { token, reward: "5", deadline: "99", contentHash: keccak256(toHex("sub")), parent })) as any;
+  assert.equal(decodeFunctionData({ abi: tokyoWorkAbi, data: viaTool.data }).functionName, "postSub");
+  assert.equal(decodeFunctionData({ abi: tokyoWorkAbi, data: c.post(TokyoWorkClient.terms({ token, reward: 5n, deadline: 99n, contentHash: keccak256(toHex("p")) })).data }).functionName, "post");
 });
 
 test("acceptWithAdmission builder and admissionTypedData match the contract digest, from on-chain values only", async () => {
   const c = mk(); const id = await c.nextId(poster.address);
-  await send(poster, c.approveToken(token, market, 1_000_000n));
+  await send(poster, c.approveToken(token, market, 1_000_000n, 1_000_000n));
   await send(poster, c.post(TokyoWorkClient.terms({ token, reward: 1_000_000n, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, admitter: juror.address, contentHash: keccak256(toHex("admit")) })));
   const vd = (await pub.getBlock()).timestamp + 3600n;
   const td = await c.admissionTypedData(id, worker.address, 0n, vd);
@@ -156,14 +198,23 @@ test("acceptWithAdmission builder and admissionTypedData match the contract dige
   const sig = await juror.signTypedData(td as any);                                                  // the admitter signs in the test harness only
   const tx = c.acceptWithAdmission(id, 0n, vd, sig);
   assert.ok(tx.description.includes(id) && tx.description.includes(String(vd)) && /admitter/.test(tx.description));
-  await send(worker, tx); assert.equal(await c.statusOf(id), "Active");
-  const viaTool = (await callTool(c, "twp_accept_with_admission", { id, voucherDeadline: vd.toString(), signature: sig })) as any; assert.equal(viaTool.to, market);
+  assert.ok(td.description.toLowerCase().includes(`admitter=${juror.address}`.toLowerCase()) && td.description.includes("status=Open") && td.description.includes("reward=1000000"));
+  await assert.rejects(() => c.admissionTypedData(id, worker.address, 0n, vd, { expectedTermsHash: keccak256(toHex("other")) }), /terms hash/);
+  await assert.rejects(() => c.admissionTypedData(id, worker.address, 0n, vd, { admitter: worker.address }), /admitter/);
   await assert.rejects(() => new TokyoWorkClient({ market, chainId: 31337 }).admissionTypedData(id, worker.address, 0n, vd), /reader/);
+  const args = { id, voucherDeadline: vd.toString(), signature: sig };
+  await assert.rejects(() => callTool(c, "twp_accept_with_admission", args), /missing admitter/);
+  await assert.rejects(() => callTool(c, "twp_accept_with_admission", { ...args, admitter: worker.address }), /admitter/);
+  await assert.rejects(() => callTool(new TokyoWorkClient({ market, chainId: 31337 }), "twp_accept_with_admission", { ...args, admitter: juror.address }), /reader/);
+  const viaTool = (await callTool(c, "twp_accept_with_admission", { ...args, admitter: juror.address })) as any; assert.equal(viaTool.to, market); assert.ok(viaTool.description.includes("status=Open"));
+  await send(worker, tx); assert.equal(await c.statusOf(id), "Active");
+  await assert.rejects(() => callTool(c, "twp_accept_with_admission", { ...args, admitter: juror.address }), /not Open/);
+  await assert.rejects(() => c.admissionTypedData(id, worker.address, 0n, vd), /not Open/);
 });
 
 test("twp_settle says due only once the exit's time has come", async () => {
   const c = mk(); const id = await c.nextId(poster.address);
-  await send(poster, c.approveToken(token, market, 1_000_000n));
+  await send(poster, c.approveToken(token, market, 1_000_000n, 1_000_000n));
   await send(poster, c.post(TokyoWorkClient.terms({ token, reward: 1_000_000n, deadline: (await pub.getBlock()).timestamp + 5n * 86400n, contentHash: keccak256(toHex("due")) })));
   await send(worker, c.accept(id)); await send(worker, c.deliver(id, keccak256(toHex("w"))));
   const early = (await callTool(c, "twp_settle", { id })) as any; assert.equal(early.due, false); assert.ok(early.at && !early.tx);
