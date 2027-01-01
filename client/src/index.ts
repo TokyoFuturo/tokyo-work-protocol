@@ -57,6 +57,7 @@ export class TokyoWorkClient {
     const ok = [this.opts.market, this.opts.arbiter].some((a) => a && a.toLowerCase() === spender.toLowerCase());
     if (!ok) throw new Error("refused: the spender must be the configured market or arbiter");
     if (amount > cap) throw new Error(`refused: amount ${amount} is above the job-sized cap ${cap}; approve only what this job needs`);
+    if (amount >= 1n << 128n) throw new Error("refused: no unlimited or near-unlimited approvals (an amount of 2^128 or more), whatever cap is given");   // the caller supplies the cap, so the absolute ceiling must live here
     return this.tx(token, ERC20_APPROVE, "approve", [spender, amount], `Allow ${spender} to move ${amount} raw base units (no decimals applied) of token ${token}`);
   }
   /** Approve exactly reward + fee for posting (the fee rate is read from the market; needs a reader). */
@@ -68,7 +69,7 @@ export class TokyoWorkClient {
   }
   /** Approve exactly the bond of an Open job, in that job's own token (needs a reader). */
   async approveForAccept(id: Hex): Promise<UnsignedTx> {
-    const j = (await this.getJob(id)) as any; const t = j.terms as Terms;
+    const { t } = await this.openJob(id, {});   // refuses a job that is not Open: no standing allowance for a settled or taken job
     const tx = this.approveToken(t.token, this.opts.market, t.bond, t.bond);
     return { ...tx, description: `${tx.description}; covers the bond of job ${id}` };
   }
@@ -159,4 +160,22 @@ export class TokyoWorkClient {
   async nextTimeout(id: Hex) { const [at, selector] = (await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "nextTimeout", args: [id] })) as [bigint, Hex]; return { at, selector }; }
   async claimable(token: Address, who: Address) { return (await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "claimable", args: [token, who] })) as bigint; }
   async workerBpsOf(id: Hex) { return Number(await (await this.rd()).readContract({ address: this.opts.market, abi: tokyoWorkAbi, functionName: "workerBpsOf", args: [id] })); }
+}
+
+const METADATA_SET = { type: "event", name: "MetadataSet", inputs: [
+  { name: "agentId", type: "uint256", indexed: true }, { name: "indexedMetadataKey", type: "string", indexed: true },
+  { name: "metadataKey", type: "string", indexed: false }, { name: "metadataValue", type: "bytes", indexed: false }] } as const;
+
+/** The history of the ERC-8004 record `agent-binding` of one agent, read from the identity registry's `MetadataSet` events. An erased record and a record that never existed look the same on chain, so this is the check that tells them apart:
+ *  `suspicious` is true when the record once named another contract than `singleton` (a clean 20-byte address) and is empty or gone now, that is, when the owner of the ERC-8004 token may have erased a binding that the agent still has elsewhere.
+ *  Off chain and complete from `fromBlock` (default: the beginning); the control contract's `observe(agentId)` is the on-chain latch for the same case. */
+export async function bindingRecordHistory(reader: PublicClient, identity: Address, agentId: bigint, singleton: Address, fromBlock: bigint = 0n) {
+  const logs = (await reader.getLogs({ address: identity, event: METADATA_SET, args: { agentId }, fromBlock, toBlock: "latest" } as any)) as any[];
+  const values = logs.filter((l) => l.args?.metadataKey === "agent-binding")
+    .sort((a, b) => Number(a.blockNumber - b.blockNumber) || Number(a.logIndex - b.logIndex))
+    .map((l) => ({ block: l.blockNumber as bigint, value: (l.args.metadataValue as Hex).toLowerCase() as Hex }));
+  const namesOther = (v: Hex) => v.length === 42 && v !== ("0x" + "00".repeat(20)) && v !== singleton.toLowerCase();
+  const everNamedOther = values.some((x) => namesOther(x.value));
+  const last = values.length ? values[values.length - 1].value : ("0x" as Hex);
+  return { values, everNamedOther, current: last, suspicious: everNamedOther && !namesOther(last) };
 }
