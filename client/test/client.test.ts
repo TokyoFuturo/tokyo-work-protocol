@@ -1,3 +1,4 @@
+import { bindingRecordHistory } from "../src/index.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -107,6 +108,7 @@ test("approvals go only to the configured market or arbiter, and only up to a jo
   assert.throws(() => c.approveToken(token, "0x000000000000000000000000000000000000dEaD", 1n, 1n), /refused/);
   assert.throws(() => c.approveToken(token, market, (1n << 256n) - 1n, 1_000_000n), /job-sized cap/);
   assert.throws(() => c.approveToken(token, market, 1_000_001n, 1_000_000n), /job-sized cap/);
+  assert.throws(() => c.approveToken(token, market, 1n << 200n, 1n << 200n), /unlimited or near-unlimited/);   // v0.7.3: the ceiling holds even when the caller sets cap = amount
   const ok = c.approveToken(token, market, 1_000_000n, 1_000_000n);
   assert.equal(ok.to, token); assert.ok(ok.description.includes(token) && ok.description.includes("1000000 raw base units"));
   assert.equal(c.approveToken(token, arbiter, 1n, 1n).to, token);
@@ -220,4 +222,18 @@ test("twp_settle says due only once the exit's time has come", async () => {
   const early = (await callTool(c, "twp_settle", { id })) as any; assert.equal(early.due, false); assert.ok(early.at && !early.tx);
   await warp(86400 + 5);
   const late = (await callTool(c, "twp_settle", { id })) as any; assert.equal(late.due, true); assert.ok(late.tx);
+});
+
+test("bindingRecordHistory flags a record that once named another contract and was erased", async () => {
+  const singleton = "0x00000000000000000000000000000000000000a1" as const, other = "0x00000000000000000000000000000000000000b2";
+  const log = (block: bigint, value: string) => ({ blockNumber: block, logIndex: 0, args: { metadataKey: "agent-binding", metadataValue: value } });
+  const mk = (logs: any[]) => ({ getLogs: async () => logs } as any);
+  const erased = await bindingRecordHistory(mk([log(5n, other), log(9n, "0x")]), "0x00000000000000000000000000000000000000c3", 7n, singleton);
+  assert.equal(erased.suspicious, true); assert.equal(erased.everNamedOther, true);
+  const standing = await bindingRecordHistory(mk([log(5n, other)]), "0x00000000000000000000000000000000000000c3", 7n, singleton);
+  assert.equal(standing.suspicious, false);   // still names the other contract: the control contract already refuses it
+  const never = await bindingRecordHistory(mk([log(5n, singleton), log(9n, "0x")]), "0x00000000000000000000000000000000000000c3", 7n, singleton);
+  assert.equal(never.suspicious, false); assert.equal(never.everNamedOther, false);
+  const none = await bindingRecordHistory(mk([]), "0x00000000000000000000000000000000000000c3", 7n, singleton);
+  assert.equal(none.suspicious, false);
 });
