@@ -25,13 +25,28 @@ contract AgentControl is IAgentControl {
         if (!ok) revert Unsupported();
     }
 
+    /// @dev The ERC-8004 metadata record `agent-binding` (ERC-8217: exactly the 20-byte address of the canonical binding contract). 0 = cannot be read cleanly, or it holds something other than this singleton's address (the agent is bound elsewhere or the record is malformed); 1 = no record; 2 = the record names this singleton.
+    ///      Only the first 96 bytes of the answer are copied, so a long record costs nothing.
+    function _record(uint256 agentId) internal view returns (uint8) {
+        bytes memory cd = abi.encodeWithSignature("getMetadata(uint256,string)", agentId, "agent-binding");
+        bytes memory out = new bytes(96); address idr = identity; bool ok; uint256 n; uint256 off; uint256 len; uint256 v;
+        assembly { ok := staticcall(150000, idr, add(cd, 32), mload(cd), add(out, 32), 96) n := returndatasize() off := mload(add(out, 32)) len := mload(add(out, 64)) v := mload(add(out, 96)) }
+        if (!ok || n < 64 || off != 0x20) return 0;
+        if (len == 0) return 1;
+        return (len == 20 && n >= 96 && (v >> 96) == uint256(uint160(binding8217))) ? 2 : 0;
+    }
+
     /// @dev Resolves the control token. `bindingOf(uint256)` returns `(uint8 standard, address boundAddress, uint256 tokenId)`, a static struct: exactly 96 bytes with clean words.
-    ///      - answered, ERC721 (standard 0): the bound token controls the agent;
+    ///      The ERC-8004 record `agent-binding` is read first (`_record`): an unreadable record, or one that names another contract, makes the agent unsupported (it is bound somewhere this version does not read; it must not look unbound).
+    ///      - answered, ERC721 (standard 0): the bound token controls the agent (a binding to the agent token itself is a binding like any other);
     ///      - answered with any other standard, a wrong length, or a dirty word: unsupported in this version (nobody controls it);
-    ///      - reverted with exactly `UnknownAgent(uint256)`, or the singleton has no code: the agent is not bound, so the ERC-8004 token itself controls it;
-    ///      - reverted any other way (including out of gas): unsupported. A caller cannot switch control to the agent token by starving the call.
+    ///      - reverted with exactly `UnknownAgent(uint256)` carrying THIS agent id and no record naming the singleton, or the singleton has no code: the agent is not bound, so the ERC-8004 token itself controls it;
+    ///      - reverted any other way (including out of gas, or `UnknownAgent` for another id, or `UnknownAgent` while the record names the singleton): unsupported. A caller cannot switch control to the agent token by starving the call.
+    ///      A singleton that answers while the record is absent is still read (a non-compliant deployment, trusted as the configured singleton); the record is only used to refuse, never to admit.
     function _tryResolve(uint256 agentId) internal view returns (bool ok, address nft, uint256 tokenId) {
         if (binding8217 != address(0) && binding8217.code.length != 0) {
+            uint8 rec = _record(agentId);
+            if (rec == 0) return (false, address(0), 0);
             (bool s_, bytes memory r) = binding8217.staticcall{gas: 100_000}(abi.encodeWithSignature("bindingOf(uint256)", agentId));
             if (s_) {
                 if (r.length != 96) return (false, address(0), 0);
@@ -40,7 +55,8 @@ contract AgentControl is IAgentControl {
                 if (std == 0 && bound != 0 && bound <= type(uint160).max) return (true, address(uint160(bound)), tid);   // a binding to the zero address controls nothing
                 return (false, address(0), 0);
             }
-            if (!(r.length == 36 && bytes4(r) == bytes4(keccak256("UnknownAgent(uint256)")))) return (false, address(0), 0);
+            uint256 eid; if (r.length == 36) assembly { eid := mload(add(r, 36)) }
+            if (!(r.length == 36 && bytes4(r) == bytes4(keccak256("UnknownAgent(uint256)")) && eid == agentId) || rec == 2) return (false, address(0), 0);
         }
         return (true, identity, agentId);
     }

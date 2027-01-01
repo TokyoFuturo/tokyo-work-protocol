@@ -37,9 +37,11 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     uint32  public constant MAX_WINDOW = 30 days;
     uint16  public constant MAX_FEE_BPS = 1000;
     uint16  public constant MIN_MARGIN_BPS = 1000;      // a worker who hires out part of a job keeps at least this share of the reward
-    uint256 public constant TRANSFER_GAS = 200_000;     // gas given to a payout transfer; a token that needs more is credited instead
+    uint256 private constant TRANSFER_GAS = 200_000;     // gas given to a payout transfer; a token that needs more is credited instead
     bytes32 public constant ACCEPT_SCOPE = keccak256("twp.accept");   // operator scope that lets an agent's operator accept jobs as that agent
-    uint256 public constant REPUTATION_GAS = 300_000;   // gas given to the ERC-8004 write; failure never blocks settlement
+    address private constant SENTINEL = address(uint160(uint256(keccak256("TWP.sentinel"))));   // a team that says yes to this address says yes to everyone: it is not a team (as in the panel and the jury)
+    uint256 private constant SIG_GAS = 400_000;          // gas given to an ERC-1271 admission check
+    uint256 private constant REPUTATION_GAS = 300_000;   // gas given to the ERC-8004 write; failure never blocks settlement
 
     uint16  public immutable feeBps;
     address public immutable feeRecipient;
@@ -61,6 +63,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     mapping(uint256 => uint256) private _agentOpen;   // agentId => jobs accepted and not yet settled
     mapping(uint256 => uint256) private _detachCount;  // detach calls ever made for an agent: a sale snapshot pins it, so a detach after the buyer looked changes the snapshot
     mapping(bytes32 => bool) private _detached;       // jobs set aside from the open count by `detachAgent`
+    mapping(bytes32 => uint8) public feedbackDue;     // 1 = a 'paid' mark, 2 = an 'unpaid' mark whose write failed at settlement and can still be made by `retryFeedback`
     uint256 private _lock = 1;
 
     constructor(uint16 feeBps_, address feeRecipient_, address sink_, address reputation_, address identity_, address agentControl_) {
@@ -69,8 +72,6 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     }
 
     modifier nonReentrant() { if (_lock != 1) revert Reentrant(); _lock = 2; _; _lock = 1; }
-
-    event AgentDetached(bytes32 indexed id, uint256 indexed agentId, address indexed by);
 
     // ------------------------------------------------------------------ posting
     function post(Terms calldata t) external nonReentrant returns (bytes32 id) {
@@ -85,10 +86,10 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (t.rejectBps > 10_000 || t.rulingLapseBps > 10_000 || t.forfeitToPosterBps > 10_000) revert BadTerms();
         if (t.silenceBps < MIN_SILENCE_BPS || t.silenceBps > 10_000) revert BadTerms();
         if (t.arbiter == poster || t.reservedFor == poster || t.admitter == poster) revert BadTerms();
-        if (poster == sink || _isGroupMember(t.arbiter, poster)) revert BadTerms();   // the sink must not post (it would capture a bond meant for it), and the poster must not sit on the group that rules on its own job
+        if (t.arbiter == sink || t.arbiter == address(this) || t.admitter == address(this) || t.reservedFor == address(this) || poster == sink || _isGroupMember(t.arbiter, poster)) revert BadTerms();   // the sink must not post (it would capture a bond meant for it), and the poster must not sit on the group that rules on its own job
         if (t.arbiter != address(0) && t.rulingLapseBps < MIN_LAPSE_BPS) revert BadTerms();   // a silent arbiter must never let the poster keep the work for free
         if (t.arbiter != address(0) && t.reservedFor == t.arbiter) revert BadTerms();
-        if (t.admitter != address(0) && (t.admitter == t.arbiter || t.admitter == sink || t.admitter == t.reservedFor)) revert BadTerms();   // a screener must not also rule, profit from forfeits or be the one worker it screens
+        if (t.admitter != address(0) && (t.admitter == t.arbiter || t.admitter == sink || t.admitter == t.reservedFor || _isGroupMember(t.arbiter, t.admitter))) revert BadTerms();   // a screener must not also rule, profit from forfeits or be the one worker it screens
         if (t.reservedFor != address(0) && (t.reservedFor == sink || _isGroupMember(t.arbiter, t.reservedFor))) revert BadTerms();   // a reservation nobody may take is refused up front
         if (t.reservedFor != address(0) && (t.reservedUntil <= block.timestamp || t.reservedUntil > t.deadline)) revert BadTerms();
         id = keccak256(abi.encode(block.chainid, address(this), poster, _nonce[poster]++));
@@ -182,17 +183,19 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         return keccak256(abi.encodePacked("\x19\x01", domain, voucher));
     }
 
-    /// @dev EOA signature (low-s only, so a signature cannot be re-encoded) or ERC-1271 contract. Never reverts.
+    /// @dev EOA signature (low-s only, so a signature cannot be re-encoded) or ERC-1271 contract. Returns false on any failure; reverts only `LowGas` when too little gas is left to give a contract signer its fair share.
     function _validSignature(address signer, bytes32 digest, bytes calldata sig) internal view returns (bool) {
         bytes memory code = signer.code;
         if (code.length == 0) return _ecdsaOk(signer, digest, sig);
         // an EIP-7702 delegated account (code is 0xef0100 plus an address) may still sign with its own key; otherwise it is asked as an ERC-1271 contract
         if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00 && _ecdsaOk(signer, digest, sig)) return true;
-        // all remaining gas goes to the signer (ERC-1271 warns against a fixed amount, and a heavy P-256 or multisig check must not be refused); only 32 bytes of the answer are copied, so a returned-data bomb costs nothing
+        // the signer gets a capped amount (enough for a P-256 or multisig check) so a gas-burning signer cannot starve the rest of `accept`; only 32 bytes of the answer are copied, so a returned-data bomb costs nothing
         bytes memory cd = abi.encodeWithSelector(0x1626ba7e, digest, sig);
         bool ok; bytes32 w;
-        assembly { ok := staticcall(gas(), signer, add(cd, 32), mload(cd), 0, 32) if lt(returndatasize(), 32) { ok := 0 } w := mload(0) }
-        return ok && bytes4(w) == bytes4(0x1626ba7e);
+        if (gasleft() < SIG_GAS + 100_000) revert LowGas();   // the signer gets a fixed cap and the rest of the call keeps enough gas
+        uint256 g = SIG_GAS;
+        assembly { ok := staticcall(g, signer, add(cd, 32), mload(cd), 0, 32) if lt(returndatasize(), 32) { ok := 0 } w := mload(0) }
+        return ok && w == bytes32(bytes4(0x1626ba7e));   // the whole word: the selector, left-aligned, and zeros
     }
 
     function _ecdsaOk(address signer, bytes32 digest, bytes calldata sig) private pure returns (bool) {
@@ -219,7 +222,8 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (msg.sender == j.poster || msg.sender == sink) revert SelfDeal();   // the sink takes forfeited bonds, so it must not be the one who forfeits
         if (t.arbiter != address(0) && (msg.sender == t.arbiter || _isGroupMember(t.arbiter, msg.sender))) revert SelfDeal();
         if (t.parent != bytes32(0) && msg.sender == _jobs[t.parent].poster) revert SelfDeal();   // the parent's poster must not be the helper that holds the parent's worker hostage
-        if (agentId != 0 && (_ownsAgent(agentId, j.poster) || (t.arbiter != address(0) && _ownsAgent(agentId, t.arbiter)))) revert SelfDeal();   // one agent must not hire itself or judge itself through another of its authorized addresses
+        if (msg.sender.code.length != 0 && (_isGroupMember(msg.sender, j.poster) || _isGroupMember(msg.sender, t.arbiter) || _isGroupMember(msg.sender, t.admitter) || _isGroupMember(msg.sender, sink)) && !_isGroupMember(msg.sender, SENTINEL)) revert SelfDeal();   // a team worker (same `isMember` convention) that lists one of the job's own judges, screener, poster or sink as a member is the poster on both sides
+        if (agentId != 0 && (_ownsAgent(agentId, j.poster) || _ownsNz(agentId, t.arbiter) || _ownsNz(agentId, t.admitter) || _ownsNz(agentId, sink) || _ownsNz(agentId, _jobs[t.parent].poster))) revert SelfDeal();   // one agent must not hire itself or judge itself through another of its authorized addresses
         if (t.reservedFor != address(0) && block.timestamp < t.reservedUntil && msg.sender != t.reservedFor) revert NotReserved();
         if (agentId != 0 && !_ownsAgent(agentId, msg.sender)) revert BadAgent();
         if (agentId != 0) _agentOpen[agentId] += 1;
@@ -234,7 +238,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     /// @notice Stop an unfinished job from counting as open work of an agent, when its worker may no longer act for that agent (for example a revoked operator), so that it
     ///         cannot block a sale. Only someone who may act for the agent now can call it. The job KEEPS the agent id: it still writes to the agent's reputation when it settles,
     ///         and every check tied to the agent still applies. Money, parties and exits are unchanged. A buyer finds such jobs by the `AgentDetached` event.
-    function detachAgent(bytes32 id) external nonReentrant {
+    function detachAgent(bytes32 id) external override nonReentrant {
         Job storage j = _jobs[id];
         uint256 agentId = j.agentId;
         if (_detached[id] || (j.status != Status.Active && j.status != Status.Delivered && j.status != Status.RejectPending && j.status != Status.Disputed)) revert BadStatus();
@@ -339,7 +343,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         r;                                                              // the return value is ignored: what the balance did decides, as in `_send`, so a credit is neither locked by an odd return format nor burned by a token that says true and moves nothing
         uint256 b1 = _balFull(token);
         uint256 out = b0 > b1 ? b0 - b1 : 0;
-        if (out == 0) revert BadToken();                                // nothing left: the credit stays
+        if (out == 0 || out > amount) revert BadToken();                // nothing left, or more left than asked (it would drain other jobs' escrow): undo, the credit stays
         if (out < amount) { _credit[token][msg.sender] = amount - out; _owed[token] += amount - out; amount = out; }   // a partial transfer pays what left and keeps the rest as credit
         emit Withdrawn(token, msg.sender, to, amount);
     }
@@ -350,9 +354,15 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (msg.sender != j.poster) revert NotPoster();
         if (j.status != Status.Open) revert BadStatus();
         if (j.terms.reservedFor != address(0)) revert AlreadyReserved();
-        if (worker == address(0) || worker == j.poster || worker == j.terms.arbiter || worker == j.terms.admitter || worker == sink || _isGroupMember(j.terms.arbiter, worker) || until <= block.timestamp || until > j.terms.deadline) revert BadTerms();
+        if (_conflicted(j, worker) || until <= block.timestamp || until > j.terms.deadline) revert BadTerms();
         j.terms.reservedFor = worker; j.terms.reservedUntil = until;
         emit JobReserved(id, worker, until, j.terms.reward, j.terms.bond);
+    }
+
+    /// @dev A worker that could not be reserved for this job: zero, the poster, the arbiter, the admitter, the sink, the parent's poster, or a member of the arbiter group.
+    function _conflicted(Job storage j, address w) private view returns (bool) {
+        Terms storage t = j.terms;
+        return w == address(0) || w == j.poster || w == t.arbiter || w == t.admitter || w == sink || w == _jobs[t.parent].poster || _isGroupMember(t.arbiter, w);
     }
 
     function reserveFromTender(bytes32 id, address tender, bytes32 tenderId) external nonReentrant {
@@ -365,7 +375,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         ISealedBidTender.TenderTerms memory tt = T.termsOf(tenderId);
         if (tt.targetRef != keccak256(abi.encode(block.chainid, address(this), id)) || tt.contentHash != j.terms.contentHash) revert BadTerms();   // an award for other content must not set this job's price
         ISealedBidTender.Award[] memory a = T.awardOf(tenderId);
-        if (a.length != 1 || a[0].winner == address(0) || a[0].winner == j.poster || a[0].winner == j.terms.arbiter || a[0].winner == j.terms.admitter || a[0].winner == sink || _isGroupMember(j.terms.arbiter, a[0].winner) || a[0].price == 0 || a[0].price > j.terms.reward) revert BadTerms();
+        if (a.length != 1 || _conflicted(j, a[0].winner) || a[0].price < MIN_REWARD || a[0].price > j.terms.reward || tt.contentHash == 0 || tt.units != 1 || tt.revealDeadline > block.timestamp) revert BadTerms();   // one award for one unit, and the tender's own reveal time has passed
         uint256 surplus = j.terms.reward - a[0].price;
         j.terms.reward = a[0].price;
         _releaseSub(j, surplus);                              // the surplus goes back to the poster below, so a helper job's budget shrinks with it
@@ -379,10 +389,12 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     function postSub(bytes32 parent, Terms calldata t) external nonReentrant returns (bytes32 id) {
         Job storage p = _jobs[parent];
         if (p.status != Status.Active || msg.sender != p.worker || p.terms.parent != bytes32(0)) revert BadStatus();
-        if (uint256(t.deadline) + t.reviewWindow > p.terms.deadline || t.token != p.terms.token) revert BadTerms();   // the helper job must be reviewable before the parent's own delivery time runs out
+        if (uint256(t.deadline) + t.reviewWindow + t.escalateWindow + t.rulingWindow > p.terms.deadline || t.token != p.terms.token) revert BadTerms();   // the helper job must be reviewable before the parent's own delivery time runs out
+        address pp = p.poster;   // the parent's poster must not be a role on the helper job
+        if (t.arbiter == pp || t.admitter == pp || t.reservedFor == pp || _isGroupMember(t.arbiter, pp)) revert BadTerms();
         uint256 cap = (p.terms.reward * (10_000 - MIN_MARGIN_BPS)) / 10_000;
         if (t.reward > cap) revert BadTerms();   // checked first so a huge reward is BadTerms, not an overflow panic
-        uint256 spent = _subSpent[parent] + t.reward;
+        uint256 spent = _subSpent[parent] + t.reward + (t.reward * feeBps) / 10_000;   // the fee the worker pays on the helper job is spent for good (never returned), so it counts against the margin
         if (spent > cap) revert BadTerms();
         _subSpent[parent] = spent;
         Terms memory m = t; m.parent = parent;
@@ -392,7 +404,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
 
     function subSpent(bytes32 parent) external view returns (uint256) { return _subSpent[parent]; }
 
-    /// @dev `_subSpent[parent]` is the sum of the rewards still committed to helper jobs of `parent`. Money that returns to the poster unspent is no longer committed.
+    /// @dev `_subSpent[parent]` is the sum of the rewards still committed to helper jobs of `parent`, plus the fees paid on them (a fee is never returned, so it is never released). Money that returns to the poster unspent is no longer committed.
     function _releaseSub(Job storage j, uint256 amount) private {
         bytes32 parent = j.terms.parent;
         if (parent != bytes32(0) && amount != 0) {
@@ -405,9 +417,9 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     /// @dev Worker gets `bps` of the reward plus the bond back; poster gets the rest of the reward.
     function _payWorker(bytes32 id, Job storage j, Outcome o, uint16 bps) internal {
         uint256 share = (j.terms.reward * bps + (o == Outcome.Silence ? 9_999 : 0)) / 10_000;   // silence rounds the worker's share UP, so "at least silenceBps" holds to the unit (bps <= 10000, so it never exceeds the reward)
-        _settle[id] = uint24(bps);
+        _settle[id] = uint24(o == Outcome.Silence ? (share * 10_000) / j.terms.reward : bps);   // report the share actually paid (silence rounds up)
         _releaseSub(j, j.terms.reward - share);               // whatever goes back to a helper job's poster is no longer committed
-        _finish(id, j, share == j.terms.reward ? Status.Paid : Status.Rejected, o, share + j.terms.bond, j.terms.reward - share, 0);
+        _finish(id, j, share == j.terms.reward && (o != Outcome.Silence || bps == 10_000) ? Status.Paid : Status.Rejected, o, share + j.terms.bond, j.terms.reward - share, 0);
     }
 
     function _finish(bytes32 id, Job storage j, Status s, Outcome o, uint256 toWorker, uint256 toPoster, uint256 toSink) internal {
@@ -425,7 +437,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         if (worker != address(0)) _reputationFor(id, j, o, toWorker);
     }
 
-    /// @dev Try a gas-capped transfer; if it fails (blocklist, revert, out of gas) keep the amount as a credit the account can `withdraw` to any address. Never reverts.
+    /// @dev Try a gas-capped transfer; if it fails (blocklist, revert, out of gas) keep the amount as a credit the account can `withdraw` to any address. A failed transfer never reverts; only a token that takes MORE than asked does (`BadToken`).
     ///      A call that succeeds but returns something other than a clean `true` is judged by the balance, not the return data: funds that really left must not also be credited.
     ///      A token whose balance cannot be read at that moment is credited (the damage stays inside that one token).
     function _send(bytes32 id, address token, address to, uint256 amount) internal {
@@ -439,7 +451,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
             if (ok) {                                                   // judged by what the balance did, never by the return value, except when the balance cannot be read after the call
                 uint256 b1 = _balSafe(token);
                 out = b1 == type(uint256).max ? (clean ? amount : 0) : (b0 > b1 ? b0 - b1 : 0);
-                if (out > amount) out = amount;                         // a token that takes more than asked costs the market, never pays the worker twice
+                if (out > amount) revert BadToken();                    // a token that takes more than asked would drain other jobs' escrow: undo it
             }
         }
         if (out > 0) _owed[token] -= out;
@@ -482,6 +494,8 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         return ok && r.length == 32 && abi.decode(r, (uint256)) == want;
     }
 
+    function _ownsNz(uint256 agentId, address who) private view returns (bool) { return who != address(0) && _ownsAgent(agentId, who); }
+
     function _ownsAgent(uint256 agentId, address who) internal view returns (bool) {
         if (identityRegistry != address(0)) {
             if (_isWord(identityRegistry, 150_000, abi.encodeWithSelector(0x6352211e, agentId), uint256(uint160(who)))) return true;                 // ownerOf
@@ -498,20 +512,32 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
     /// @dev The worker's share of the REWARD (the bond is not reward): expiry pays the worker nothing, every other path returns the bond with the share. Judged on the share in bps, so a tiny partial that floors to zero is a partial, not a non-payment.
     function _reputationFor(bytes32 id, Job storage j, Outcome o, uint256 toWorker) internal {
         uint256 rewardShare = o == Outcome.Expired ? 0 : toWorker - j.terms.bond;
-        _writeReputation(id, j, rewardShare == j.terms.reward && o != Outcome.RejectionStood && o != Outcome.RulingLapse, rewardShare == 0 && uint16(_settle[id]) == 0);   // a rejection that stood or a lapsed ruling is never written as 'paid', even when the terms made it pay in full
+        _writeReputation(id, j, rewardShare == j.terms.reward && j.status == Status.Paid && o != Outcome.RejectionStood && o != Outcome.RulingLapse, rewardShare == 0 && uint16(_settle[id]) == 0);   // a rejection that stood or a lapsed ruling is never written as 'paid', even when the terms made it pay in full
     }
 
     function _writeReputation(bytes32 id, Job storage j, bool paidInFull, bool unpaid) internal {
         uint256 aid = j.agentId;
         if (reputationRegistry == address(0) || identityRegistry == address(0) || aid == 0 || (!paidInFull && !unpaid)) return;
+        if (!_feedback(id, aid, paidInFull)) feedbackDue[id] = paidInFull ? 1 : 2;   // a failed write is kept for `retryFeedback`
+    }
+
+    function _feedback(bytes32 id, uint256 aid, bool paidInFull) private returns (bool ok) {
         bytes memory data = abi.encodeWithSignature(
             "giveFeedback(uint256,int128,uint8,string,string,string,string,bytes32)",
             aid, paidInFull ? int128(100) : int128(-100), uint8(2), "twp.job", paidInFull ? "paid" : "unpaid", "", "", bytes32(0)
         );
-        address reg = reputationRegistry; uint256 g = REPUTATION_GAS; bool ok;
-        if (gasleft() < (g * 64) / 63 + 40_000) revert LowGas(); // the 63/64 rule must not let a caller starve the write
+        address reg = reputationRegistry; uint256 g = REPUTATION_GAS;
+        if (gasleft() < (g * 64) / 63 + 50_000) revert LowGas(); // the 63/64 rule must not let a caller starve the write; the rest also pays for the retry flag and the event after a burned call
         assembly { ok := call(g, reg, 0, add(data, 32), mload(data), 0, 0) }
         emit ReputationWritten(id, aid, ok);
+    }
+
+    /// @notice Anyone: write a feedback mark that failed at settlement (1 = paid, 2 = unpaid, 0 = nothing due). The flag is cleared before the call and put back if the call fails again, so a mark is written at most once and a failing registry never blocks anything.
+    function retryFeedback(bytes32 id) external nonReentrant {
+        uint8 d = feedbackDue[id];
+        if (d == 0) revert BadStatus();
+        feedbackDue[id] = 0;
+        if (!_feedback(id, _jobs[id].agentId, d == 1)) feedbackDue[id] = d;
     }
 
     // ------------------------------------------------------------------ views
@@ -555,7 +581,7 @@ contract TokyoWork is ITokyoWork, ITokyoWorkAwards, ITokyoWorkSubJobs, ITokyoWor
         Job storage j = _jobs[id];
         Status s = j.status;
         if (s == Status.Open || s == Status.Active) return (j.terms.deadline + 1, this.expire.selector);
-        if (s == Status.Delivered) return (uint64(_silenceAt(j, address(0))), this.claimAfterSilence.selector);   // the time from which ANYONE may claim
+        if (s == Status.Delivered) return (uint64(_silenceAt(j, j.worker)), this.claimAfterSilence.selector);   // the time from which the worker may claim (anyone may claim later when silenceBps < 10000)
         if (s == Status.RejectPending) return (j.terms.arbiter == address(0) ? j.stateAt : j.stateAt + j.terms.escalateWindow, this.settleRejection.selector);
         if (s == Status.Disputed) return (j.stateAt + j.terms.rulingWindow, this.settleLapsedRuling.selector);
         return (0, bytes4(0));

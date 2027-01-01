@@ -13,10 +13,13 @@ contract JobStats {
         uint32 split;           // jobs where the worker was paid part of the reward, or paid after a rejection that stood or a ruling that lapsed (a split ruling, a standing rejection)
         uint32 rejected;        // jobs where the worker was paid nothing after a rejection or ruling
         uint32 refunded;        // jobs that ended Refunded (the worker abandoned or ran out of time)
-        uint32 counterparties;  // distinct posters who actually paid this worker
+        uint32 counterparties;  // distinct posters who paid this worker and did not reject first, summed over every token: see `tokenStatsOf` for a per-token count
     }
 
     mapping(address market => mapping(address worker => Stats)) private _stats;
+    struct TokenStats { uint32 paid; uint32 counterparties; }   // paid = jobs counted as paid or partly paid in this token (not RejectionStood)
+    mapping(address market => mapping(address worker => mapping(address token => TokenStats))) private _tokenStats;
+    mapping(address market => mapping(address worker => mapping(address token => mapping(address poster => bool)))) private _seenToken;
     mapping(address market => mapping(address worker => mapping(address token => uint256))) private _paidVolume;
     mapping(address market => mapping(address worker => mapping(address poster => bool))) private _seen;
     mapping(address market => mapping(bytes32 id => bool)) public recorded;
@@ -36,17 +39,18 @@ contract JobStats {
         recorded[address(market)][id] = true;
         Stats storage st = _stats[address(market)][j.worker];
         if (s == ITokyoWork.Status.Paid) {
-            _countPoster(address(market), j.worker, j.poster, st);
             ITokyoWork.Outcome o = market.outcomeOf(id);
+            _countPoster(address(market), j.worker, j.poster, j.terms.token, o, st);
             if (o == ITokyoWork.Outcome.Silence) st.silence++;
             else if (o == ITokyoWork.Outcome.RejectionStood || o == ITokyoWork.Outcome.RulingLapse) st.split++;   // the poster rejected and the terms still paid: not an approval, so not `paid`
             else st.paid++;
             _paidVolume[address(market)][j.worker][j.terms.token] += j.terms.reward;
         } else if (s == ITokyoWork.Status.Rejected) {
-            uint256 share = (j.terms.reward * market.workerBpsOf(id)) / 10_000;
+            ITokyoWork.Outcome o = market.outcomeOf(id);
+            uint256 share = (j.terms.reward * market.workerBpsOf(id) + (o == ITokyoWork.Outcome.Silence ? 9_999 : 0)) / 10_000;   // the market's own rounding: a silence share rounds up
             if (share > 0) {   // judged on what was actually paid: a share that rounds to zero is a non-payment
-                _countPoster(address(market), j.worker, j.poster, st);
-                if (market.outcomeOf(id) == ITokyoWork.Outcome.Silence) st.silence++; else st.split++;   // a partial payment because the poster said nothing is silence, not a ruling
+                _countPoster(address(market), j.worker, j.poster, j.terms.token, o, st);
+                if (o == ITokyoWork.Outcome.Silence) st.silence++; else st.split++;   // a partial payment because the poster said nothing is silence, not a ruling
                 _paidVolume[address(market)][j.worker][j.terms.token] += share;
             }
             else st.rejected++;
@@ -56,9 +60,17 @@ contract JobStats {
         emit Recorded(address(market), id, j.worker, s);
     }
 
-    function _countPoster(address market, address worker, address poster, Stats storage st) private {
+    /// @dev A poster counts once per worker (and once per token) when it actually paid and did not first reject the work: a rejection that stood is not a counterparty.
+    function _countPoster(address market, address worker, address poster, address token, ITokyoWork.Outcome o, Stats storage st) private {
+        if (o == ITokyoWork.Outcome.RejectionStood) return;
         if (!_seen[market][worker][poster]) { _seen[market][worker][poster] = true; st.counterparties++; }
+        TokenStats storage ts = _tokenStats[market][worker][token];
+        ts.paid++;
+        if (!_seenToken[market][worker][token][poster]) { _seenToken[market][worker][token][poster] = true; ts.counterparties++; }
     }
+
+    /// @notice Paid jobs and distinct paying posters for one token. Read this, not the totals, when the token is not one the consumer trusts: a worthless self-minted token can inflate `statsOf` but only its own row here.
+    function tokenStatsOf(address market, address worker, address token) external view returns (TokenStats memory) { return _tokenStats[market][worker][token]; }
 
     function statsOf(address market, address worker) external view returns (Stats memory) { return _stats[market][worker]; }
 

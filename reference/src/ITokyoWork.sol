@@ -178,6 +178,11 @@ interface ITokyoWorkReputation {
 /// @notice Extension: per-agent count of jobs that were accepted with this ERC-8004 agent id and have not reached a terminal status. Lets a sale of the agent refuse while work is in flight.
 interface ITokyoWorkAgentJobs {
     function openJobsOf(uint256 agentId) external view returns (uint256);
+    event AgentDetached(bytes32 indexed id, uint256 indexed agentId, address indexed by);
+    /// @notice Stop an unfinished job from counting in `openJobsOf` when its worker may no longer act for the agent (a revoked operator). Only someone who may act for the agent now can call it. The job keeps its agent id and still writes feedback. Raises `detachedCountOf`.
+    function detachAgent(bytes32 id) external;
+    /// @notice Monotonic count of `detachAgent` calls ever made for the agent; a sale snapshot pins it.
+    function detachedCountOf(uint256 agentId) external view returns (uint256);
     /// @notice An optional Agent Handover control registry (IAgentControl) or address(0). If set, the controller of an agent, or an operator the controller granted scope `keccak256("twp.accept")` (or the wildcard scope 0), may `accept` as that agent in addition to the ERC-8004 token's owner and agent wallet.
     function agentControl() external view returns (address);
 }

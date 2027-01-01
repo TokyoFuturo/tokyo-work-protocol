@@ -6,10 +6,10 @@ import {ITokyoWork} from "./ITokyoWork.sol";
 /// @title Erc8183ReadAdapter
 /// @notice Read-only view of a Tokyo Work market in the shape ERC-8183 uses (`getJob(uint256)` returning a `Job` with a `JobStatus`), so tools that already read ERC-8183 jobs can read TWP jobs. It holds no funds and has no write function.
 /// @dev The 8183 `jobId` is the job's INDEX in the market's append-only list (`idAt(jobId)`), because 8183 ids are `uint256` and TWP ids are `bytes32`. Fields that TWP does not have are reported as zero, and fields that mean something different are listed here:
-///      client = poster; provider = worker, or the reserved worker while Open; evaluator = poster (the poster approves or rejects; an arbiter rules only on disputes); budget = reward; expiredAt = the job's deadline; description = the lower-case hex of `contentHash` (the text itself is off chain); hook = zero.
+///      client = poster; provider = worker, or the reserved worker while Open; evaluator = poster (the poster approves or rejects; an arbiter rules only on disputes); budget = reward, or the amount the worker was paid for a partial payout; expiredAt = the job's deadline; description = the lower-case hex of `contentHash` (the text itself is off chain); hook = zero.
 ///      Status mapping: Open -> Open; Active -> Funded (escrow is funded from the start, a worker has accepted); Delivered, RejectPending, Disputed -> Submitted (not yet decided); Paid -> Completed; Rejected, Cancelled -> Rejected; Refunded -> Expired.
-///      ERC-8183 has no partial payment, so a job where the worker was paid a share of the reward (status Rejected in TWP, `workerBpsOf` above zero) is reported as Completed here, and `workerBps(jobId)` gives the share; a job refunded to the poster in full is Rejected. `JobStats` counts a partial as partial.
-///      `expiredAt` is the deadline plus one (TWP refunds only when the timestamp is past the deadline), and the maximum value from Delivered on, because a delivered job never refunds the poster after the deadline. `Open` also means the reward is already escrowed (TWP escrows at post). While a rejection is disputed the evaluator is the arbiter.
+///      ERC-8183 has no partial payment, so a job where the worker was paid a share of the reward (status Rejected in TWP, `workerBpsOf` above zero) is reported as Completed here with `budget` set to the amount paid, and `workerBps(jobId)` gives the share in basis points; a job refunded to the poster in full is Rejected. `JobStats` counts a partial as partial.
+///      `expiredAt` is the deadline plus one (TWP refunds only when the timestamp is past the deadline) until the job is Delivered; from Delivered on it is the time from which the market settles the job without anyone's decision (`nextTimeout`), because a delivered job is never refunded for missing the deadline. `Open` also means the reward is already escrowed (TWP escrows at post). While a rejection is disputed the evaluator is the arbiter.
 ///      The write path of ERC-8183 is NOT adapted: TWP has a worker accept step with an optional bond, and a poster cannot accept its own job, so a faithful shim would lose bonds, disputes and reputation. See NOT-DONE.md.
 contract Erc8183ReadAdapter {
     enum JobStatus { Open, Funded, Submitted, Completed, Rejected, Expired }
@@ -42,9 +42,11 @@ contract Erc8183ReadAdapter {
         j.evaluator = t.status == ITokyoWork.Status.Disputed && t.terms.arbiter != address(0) ? t.terms.arbiter : t.poster;   // while a rejection is disputed only the arbiter can decide
         j.description = _hex(t.terms.contentHash);
         j.budget = t.terms.reward;
+        if (t.status == ITokyoWork.Status.Rejected && market.workerBpsOf(id) > 0) j.budget = (t.terms.reward * market.workerBpsOf(id)) / 10_000;   // a partial payout is reported as what the worker was paid, not as the full reward
         // TWP refunds only an Open or Active job, and only when timestamp > deadline, so ERC-8183's ">= expiredAt" is deadline + 1; a delivered job never refunds the poster after the deadline, so its expiredAt is "never"
         bool decided = t.status == ITokyoWork.Status.Delivered || t.status == ITokyoWork.Status.RejectPending || t.status == ITokyoWork.Status.Disputed;
-        j.expiredAt = decided ? type(uint256).max : uint256(t.terms.deadline) + 1;
+        (uint64 at,) = market.nextTimeout(id);
+        j.expiredAt = decided ? at : uint256(t.terms.deadline) + 1;
         j.status = statusOf(t.status);
         if (j.status == JobStatus.Rejected && t.status == ITokyoWork.Status.Rejected && market.workerBpsOf(id) > 0) j.status = JobStatus.Completed;   // the worker was paid a share: not "escrow refunded to client"; read workerBps(jobId) for the share
         j.hook = address(0);
